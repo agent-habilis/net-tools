@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, RwLock, RwLockReadGuard, TryLockError, atomic::AtomicBool},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, atomic::AtomicBool},
     task::{Context, Poll},
 };
 
@@ -73,26 +73,28 @@ impl UdpSocket {
 
     /// Marks this socket as needing a rebind
     fn mark_broken(&self) {
+        self.set_broken(true);
+    }
+
+    fn set_broken(&self, broken: bool) {
         self.is_broken
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(broken, std::sync::atomic::Ordering::Release);
     }
 
     /// Rebind the underlying socket.
+    ///
+    /// When this fails, the next use of the socket tries again.
     pub fn rebind(&self) -> io::Result<()> {
-        {
-            let mut guard = self.socket.write().unwrap();
-            guard.rebind()?;
+        self.rebind_state(self.socket.write().unwrap())
+    }
 
-            // Clear errors
-            self.is_broken
-                .store(false, std::sync::atomic::Ordering::Release);
-
-            drop(guard);
-        }
-
-        // wakeup
+    /// Rebinds the socket in `state`. The socket is broken after a rebind that failed.
+    fn rebind_state(&self, mut state: RwLockWriteGuard<'_, SocketState>) -> io::Result<()> {
+        let rebound = state.rebind();
+        self.set_broken(rebound.is_err());
+        drop(state);
+        rebound?;
         self.wake_all();
-
         Ok(())
     }
 
@@ -190,8 +192,14 @@ impl UdpSocket {
     }
 
     /// Closes the socket, and waits for the underlying `libc::close` call to be finished.
+    ///
+    /// No use of the socket opens it again. Only a call of [`Self::rebind`] does.
     pub async fn close(&self) {
-        let socket = self.socket.write().unwrap().close();
+        let socket = {
+            let mut state = self.socket.write().unwrap();
+            self.set_broken(false);
+            state.close()
+        };
         self.wake_all();
         if let Some((sock, _)) = socket {
             let std_sock = sock.into_std();
@@ -286,7 +294,7 @@ impl UdpSocket {
             return Ok(());
         }
 
-        let mut guard = self.socket.write().unwrap_or_else(|e| e.into_inner());
+        let guard = self.socket.write().unwrap_or_else(|e| e.into_inner());
 
         // Re-check after acquiring the write lock — another caller may have
         // already completed the rebind while we were waiting.
@@ -294,12 +302,36 @@ impl UdpSocket {
             return Ok(());
         }
 
-        guard.rebind()?;
-        self.is_broken
-            .store(false, std::sync::atomic::Ordering::Release);
-        drop(guard);
-        self.wake_all();
-        Ok(())
+        self.rebind_state(guard)
+    }
+
+    /// Polls for the open socket, for a receiver, and rebinds a broken one first.
+    ///
+    /// A receiver that gets an error is woken when the socket is open again.
+    fn poll_recv_socket(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<RwLockReadGuard<'_, SocketState>>> {
+        if let Err(err) = self.maybe_rebind() {
+            self.wake_receiver_when_open(cx);
+            return Poll::Ready(Err(err));
+        }
+        let guard = std::task::ready!(self.poll_read_socket(&self.recv_waker, cx));
+        if let Err(err) = guard.try_get_connected().map(|_| ()) {
+            drop(guard);
+            self.wake_receiver_when_open(cx);
+            return Poll::Ready(Err(err));
+        }
+        Poll::Ready(Ok(guard))
+    }
+
+    /// Wakes the receiver of `cx` as soon as the socket is open, also when it is open now.
+    fn wake_receiver_when_open(&self, cx: &Context<'_>) {
+        self.recv_waker.register(cx.waker());
+        // The socket can be open again since the error of this receiver, and that wake did not find its waker.
+        if !self.is_broken() && !self.is_closed() {
+            cx.waker().wake_by_ref();
+        }
     }
 
     /// Poll for writable
@@ -406,11 +438,7 @@ impl UdpSocket {
         meta: &mut [noq_udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         loop {
-            if let Err(err) = self.maybe_rebind() {
-                return Poll::Ready(Err(err));
-            }
-
-            let guard = n0_future::ready!(self.poll_read_socket(&self.recv_waker, cx));
+            let guard = n0_future::ready!(self.poll_recv_socket(cx))?;
             let (socket, state) = guard.try_get_connected()?;
 
             match socket.poll_recv_ready(cx) {
@@ -543,11 +571,7 @@ impl Future for RecvFut<'_, '_> {
         let Self { socket, buffer } = &mut *self;
 
         loop {
-            if let Err(err) = socket.maybe_rebind() {
-                return Poll::Ready(Err(err));
-            }
-
-            let guard = n0_future::ready!(socket.poll_read_socket(&socket.recv_waker, cx));
+            let guard = n0_future::ready!(socket.poll_recv_socket(cx))?;
             let (inner_socket, _state) = guard.try_get_connected()?;
 
             match inner_socket.poll_recv_ready(cx) {
@@ -593,11 +617,7 @@ impl Future for RecvFromFut<'_, '_> {
         let Self { socket, buffer } = &mut *self;
 
         loop {
-            if let Err(err) = socket.maybe_rebind() {
-                return Poll::Ready(Err(err));
-            }
-
-            let guard = n0_future::ready!(socket.poll_read_socket(&socket.recv_waker, cx));
+            let guard = n0_future::ready!(socket.poll_recv_socket(cx))?;
             let (inner_socket, _state) = guard.try_get_connected()?;
 
             match inner_socket.poll_recv_ready(cx) {
@@ -1068,7 +1088,10 @@ impl Future for SendFutNoq<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use testresult::TestResult;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -1162,6 +1185,215 @@ mod tests {
         Ok(())
     }
 
+    /// An open socket whose next rebind fails, because the second socket has the port that the rebind asks for.
+    fn before_a_failed_rebind() -> TestResult<(UdpSocket, std::net::UdpSocket)> {
+        let holder = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let socket = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        // The port can go to another socket between the close and the bind of a rebind.
+        if let SocketState::Connected { addr, .. } = &mut *socket.socket.write().unwrap() {
+            *addr = holder.local_addr()?;
+        }
+        Ok((socket, holder))
+    }
+
+    /// A socket whose rebind failed, because the second socket has its port.
+    fn after_a_failed_rebind() -> TestResult<(UdpSocket, std::net::UdpSocket)> {
+        let (socket, holder) = before_a_failed_rebind()?;
+        let error = socket.rebind().expect_err("the port is taken");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{error}");
+        Ok((socket, holder))
+    }
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    /// A rebind that fails is tried again at the next use of the socket, a send or a receive.
+    #[tokio::test]
+    async fn test_failed_rebind_is_tried_again_at_the_next_use() -> TestResult {
+        let mut buffer = [0u8; 16];
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+
+        let (socket, holder) = after_a_failed_rebind()?;
+        let addr = holder.local_addr()?;
+        drop(holder);
+        socket.send_to(b"ping", peer.local_addr()?).await?;
+        let (_, from) = timeout(SOON, peer.recv_from(&mut buffer)).await??;
+        assert_eq!(from, addr, "the send leaves from the old address");
+        peer.send_to(b"pong", addr).await?;
+        let (count, _) = timeout(SOON, socket.recv_from(&mut buffer)).await??;
+        assert_eq!(
+            &buffer[..count],
+            b"pong",
+            "the socket receives after a send"
+        );
+
+        let (socket, holder) = after_a_failed_rebind()?;
+        let addr = holder.local_addr()?;
+        drop(holder);
+        let received = async {
+            // The receive opens the socket at its first poll, before the datagram is sent.
+            tokio::join!(biased; socket.recv_from(&mut buffer), peer.send_to(b"first", addr)).0
+        };
+        let (count, _) = timeout(SOON, received).await??;
+        assert_eq!(&buffer[..count], b"first", "the first use is a receive");
+        Ok(())
+    }
+
+    /// While the port is taken each use gives the error of its own try, and nothing opens another port.
+    #[tokio::test]
+    async fn test_each_use_says_that_the_port_is_taken() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let (socket, _holder) = after_a_failed_rebind()?;
+        for _ in 0..3 {
+            let sent = socket.send_to(b"ping", peer.local_addr()?).await;
+            let error = sent.expect_err("the port is taken");
+            assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{error}");
+        }
+        Ok(())
+    }
+
+    /// A socket that its owner closed stays closed, also when it waited for a rebind.
+    #[tokio::test]
+    async fn test_closed_socket_is_not_opened_by_a_use() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let broken = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        broken.mark_broken();
+        let (failed, holder) = after_a_failed_rebind()?;
+        drop(holder);
+        for (socket, why) in [(broken, "a broken socket"), (failed, "a failed rebind")] {
+            socket.close().await;
+            let sent = socket.send_to(b"ping", peer.local_addr()?).await;
+            assert!(sent.is_err(), "{why}: a send opened a closed socket");
+            assert!(socket.is_closed(), "{why}");
+        }
+        Ok(())
+    }
+
+    /// A receiver that stops at an error, as a reader of several sockets does: the error of one of them is no reason
+    /// to poll again. It runs on a task of its own, so that only the socket can wake it. The channel says when its
+    /// first poll is over, with a datagram, with an error or with none of them.
+    fn receiver_that_only_the_socket_wakes(
+        socket: &Arc<UdpSocket>,
+    ) -> (
+        tokio::task::JoinHandle<usize>,
+        tokio::sync::oneshot::Receiver<Poll<bool>>,
+    ) {
+        let (first_tx, first) = tokio::sync::oneshot::channel();
+        let (socket, mut first_tx) = (socket.clone(), Some(first_tx));
+        let receiver = tokio::spawn(std::future::poll_fn(move |cx| {
+            let mut data = [0u8; 16];
+            let mut bufs = [io::IoSliceMut::new(&mut data)];
+            let mut metas = [noq_udp::RecvMeta::default()];
+            let polled = socket.poll_recv_noq(cx, &mut bufs, &mut metas);
+            let (first, next) = match polled {
+                Poll::Ready(Ok(_)) => (Poll::Ready(true), Poll::Ready(metas[0].len)),
+                Poll::Ready(Err(_)) => (Poll::Ready(false), Poll::Pending),
+                Poll::Pending => (Poll::Pending, Poll::Pending),
+            };
+            if let Some(first_tx) = first_tx.take() {
+                first_tx.send(first).ok();
+            }
+            next
+        }));
+        (receiver, first)
+    }
+
+    /// A receiver that waits when a rebind fails is woken when a send opens the socket.
+    #[tokio::test]
+    async fn test_waiting_receiver_is_woken_when_the_socket_is_open_again() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let (socket, holder) = before_a_failed_rebind()?;
+        let (socket, addr) = (Arc::new(socket), holder.local_addr()?);
+        let (receiver, first) = receiver_that_only_the_socket_wakes(&socket);
+        assert_eq!(
+            timeout(SOON, first).await??,
+            Poll::Pending,
+            "the receiver waits"
+        );
+        socket.rebind().expect_err("the port is taken");
+        drop(holder);
+        socket.send_to(b"ping", peer.local_addr()?).await?;
+        peer.send_to(b"pong", addr).await?;
+        assert_eq!(
+            timeout(SOON, receiver).await??,
+            4,
+            "the receiver has the datagram"
+        );
+        Ok(())
+    }
+
+    /// A receiver that got the error of a failed rebind is woken when a send opens the socket.
+    #[tokio::test]
+    async fn test_receiver_is_woken_when_the_socket_is_open_again() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let (socket, holder) = after_a_failed_rebind()?;
+        let (socket, addr) = (Arc::new(socket), holder.local_addr()?);
+        let (receiver, first) = receiver_that_only_the_socket_wakes(&socket);
+        assert_eq!(
+            timeout(SOON, first).await??,
+            Poll::Ready(false),
+            "the receiver has the error"
+        );
+        drop(holder);
+        socket.send_to(b"ping", peer.local_addr()?).await?;
+        peer.send_to(b"pong", addr).await?;
+        assert_eq!(
+            timeout(SOON, receiver).await??,
+            4,
+            "the receiver has the datagram"
+        );
+        Ok(())
+    }
+
+    /// A receiver that read "socket closed" is woken when the owner opens the socket again.
+    #[tokio::test]
+    async fn test_receiver_is_woken_when_the_owner_opens_the_socket_again() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        socket.close().await;
+        let (receiver, first) = receiver_that_only_the_socket_wakes(&socket);
+        assert_eq!(
+            timeout(SOON, first).await??,
+            Poll::Ready(false),
+            "the receiver has the error"
+        );
+        socket.rebind()?;
+        peer.send_to(b"pong", socket.local_addr()?).await?;
+        assert_eq!(
+            timeout(SOON, receiver).await??,
+            4,
+            "the receiver has the datagram"
+        );
+        Ok(())
+    }
+
+    /// The socket can open between the error of a receiver and its waker: that receiver is woken at once.
+    #[tokio::test]
+    async fn test_receiver_with_an_old_error_is_woken_at_once() -> TestResult {
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let open = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let closed = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        closed.close().await;
+        let (failed, _holder) = after_a_failed_rebind()?;
+        for (socket, wakes, why) in [
+            (open, 1, "open"),
+            (closed, 0, "closed"),
+            (failed, 0, "broken"),
+        ] {
+            let count = Arc::new(Count(Default::default()));
+            socket.wake_receiver_when_open(&Context::from_waker(&count.clone().into()));
+            let woken = || count.0.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(woken(), wakes, "the socket is {why}");
+            socket.wake_all();
+            assert_eq!(woken(), wakes + 1, "{why}: the next open finds the waker");
+        }
+        Ok(())
+    }
+
     /// Regression test for the Windows behavior handled by [`is_transient_read_error`].
     ///
     /// A recv call must survive an ICMP error caused by an earlier send on the same socket.
@@ -1177,8 +1409,6 @@ mod tests {
     /// passes whether or not the fix is present.
     #[tokio::test]
     async fn test_recv_survives_icmp_unreachable_from_prior_send() -> TestResult {
-        use std::time::Duration;
-
         // The socket under test, plus a legitimate peer to deliver a real datagram.
         let receiver = UdpSocket::bind_local(IpFamily::V4, 0)?;
         let receiver_addr = receiver.local_addr()?;
