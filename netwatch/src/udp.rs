@@ -204,6 +204,9 @@ impl UdpSocket {
     /// A rebind keeps this address. When the new socket cannot connect to it, the
     /// rebind fails. A `connect` that works opens a socket whose rebind failed, also
     /// with another address, but it does not open one that [`Self::close`] closed.
+    ///
+    /// A `connect` that fails can leave an open socket with no peer: some systems end the
+    /// old connection first. The next rebind connects it to the old address again.
     pub fn connect(&self, addr: SocketAddr) -> io::Result<()> {
         trace!(%addr, "connecting");
         if self.rebind_broken(Some(addr))? {
@@ -214,13 +217,7 @@ impl UdpSocket {
 
         let mut peer = self.peer.lock().unwrap();
         let sock_ref = socket2::SockRef::from(&socket_tokio);
-        if let Err(err) = sock_ref.connect(&socket2::SockAddr::from(addr)) {
-            // The system can end the connection to the old peer before it tries the new one.
-            if peer.is_some() {
-                self.mark_broken();
-            }
-            return Err(err);
-        }
+        sock_ref.connect(&socket2::SockAddr::from(addr))?;
         *peer = Some(addr);
 
         Ok(())
@@ -1052,13 +1049,7 @@ impl UdpSender {
     ) -> Poll<io::Result<()>> {
         let mut this = self.project();
         loop {
-            if let Err(err) = this.socket.maybe_rebind() {
-                return Poll::Ready(Err(err));
-            }
-
-            let guard =
-                n0_future::ready!(this.socket.poll_read_socket(&this.socket.send_waker, cx));
-
+            // The future rebinds a broken socket, so no guard of the socket is held here.
             if this.fut.is_none() {
                 let socket = this.socket.clone();
                 this.fut.set(Some(Box::pin(async move {
@@ -1078,6 +1069,8 @@ impl UdpSender {
             // If .writable() fails, propagate the error
             result?;
 
+            let guard =
+                n0_future::ready!(this.socket.poll_read_socket(&this.socket.send_waker, cx));
             let (socket, state) = guard.try_get_connected()?;
             let result = socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
 
@@ -1226,6 +1219,62 @@ mod tests {
         handle_a.await.ok();
 
         Ok(())
+    }
+
+    /// A send goes on when another user of the socket finds it broken during the send.
+    ///
+    /// The send rebinds the socket itself then, so it holds no lock of the socket while it waits to be writable.
+    #[test]
+    fn test_send_rebinds_a_socket_that_breaks_during_the_send() -> TestResult {
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sent = sends_while_the_socket_breaks(2000);
+            done.send(sent.map_err(|err| err.to_string())).ok();
+        });
+        // The thread that waits for its own lock never ends, so this one looks at the clock.
+        let sent = ended.recv_timeout(Duration::from_secs(10));
+        sent.expect("a send waits for a lock that it holds")?;
+        Ok(())
+    }
+
+    /// Sends on a [`UdpSender`] while another thread marks the socket as broken `marks` times.
+    fn sends_while_the_socket_breaks(marks: usize) -> io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let socket = Arc::new(UdpSocket::bind_local_v4(0)?);
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let breaker = std::thread::spawn({
+                let (socket, sent) = (socket.clone(), sent.clone());
+                move || {
+                    for mark in 0..marks {
+                        // A send ends between 2 marks, and each mark comes at another point of a send.
+                        let before = sent.load(std::sync::atomic::Ordering::Acquire);
+                        while sent.load(std::sync::atomic::Ordering::Acquire) == before {
+                            std::thread::yield_now();
+                        }
+                        for _ in 0..mark % 100 {
+                            std::hint::spin_loop();
+                        }
+                        socket.mark_broken();
+                    }
+                }
+            });
+            let mut sender = socket.clone().create_sender();
+            let transmit = Transmit {
+                destination: socket.local_addr()?,
+                ecn: None,
+                contents: b"ping",
+                segment_size: None,
+                src_ip: None,
+            };
+            while !breaker.is_finished() {
+                std::future::poll_fn(|cx| Pin::new(&mut sender).poll_send(&transmit, cx)).await?;
+                sent.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        })
     }
 
     #[tokio::test]
@@ -1516,16 +1565,10 @@ mod tests {
         let socket = UdpSocket::bind_local(IpFamily::V4, 0)?;
         socket.connect(peer.local_addr()?)?;
         let wrong_family = SocketAddr::new(IpFamily::V6.local_addr(), 9);
-        for (rebinds, why) in [(false, "the socket"), (true, "a rebind")] {
-            socket.connect(wrong_family).expect_err("an IPv4 socket");
-            if rebinds {
-                socket.rebind()?;
-            } else {
-                socket.maybe_rebind()?;
-            }
-            let first = first_of_a_stranger_and_the_peer(&socket, &peer).await?;
-            assert_eq!(first, b"peer", "{why}: only the peer reaches the socket");
-        }
+        socket.connect(wrong_family).expect_err("an IPv4 socket");
+        socket.rebind()?;
+        let first = first_of_a_stranger_and_the_peer(&socket, &peer).await?;
+        assert_eq!(first, b"peer", "only the peer reaches the socket");
         Ok(())
     }
 
@@ -1546,6 +1589,32 @@ mod tests {
             socket.maybe_rebind()?;
             let first = first_of_a_stranger_and_the_peer(&socket, peer).await?;
             assert_eq!(first, b"peer", "opens: {opens}, only the peer reaches it");
+        }
+        Ok(())
+    }
+
+    /// Of 2 `connect` calls that overlap, one is the last: a rebind keeps the peer that the open socket has.
+    #[tokio::test]
+    async fn test_overlapping_connects_leave_one_peer() -> TestResult {
+        let socket = UdpSocket::bind_local_v4(0)?;
+        let peers: [SocketAddr; 2] = ["127.0.0.1:9".parse()?, "127.0.0.1:19".parse()?];
+        let start = std::sync::Barrier::new(peers.len());
+        for round in 0..2000 {
+            std::thread::scope(|scope| {
+                for peer in peers {
+                    let (socket, start) = (&socket, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        socket.connect(peer).expect("an open socket");
+                    });
+                }
+            });
+            let connected = {
+                let state = socket.socket.read().unwrap();
+                state.try_get_connected()?.0.peer_addr()?
+            };
+            let kept = *socket.peer.lock().unwrap();
+            assert_eq!(kept, Some(connected), "round {round}");
         }
         Ok(())
     }
