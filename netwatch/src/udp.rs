@@ -39,8 +39,9 @@ pub struct UdpSocket {
 /// is the max supported by a default configuration of macOS. Some platforms will silently clamp the value.
 const SOCKET_BUFFER_SIZE: usize = 7 << 20;
 
-/// Less than a datagram takes of the receive buffer, also an empty one: that is 192 bytes on macOS, and 1152 on Linux.
-const BUFFER_OF_A_DATAGRAM: usize = 64;
+/// The most datagrams that a new socket drops. A full buffer has less than a tenth of them, and so many reads
+/// take about 0.5 s with the lock of the socket.
+const MOST_DROPPED: usize = 1 << 19;
 
 impl UdpSocket {
     /// Bind only Ipv4 on any interface.
@@ -976,20 +977,25 @@ impl SocketState {
 
 /// Connects a new socket to `peer`, and drops what it received before: that can come from any address.
 ///
-/// A datagram that comes from the peer before the drop ends is lost too. A full buffer of 7 MB takes 0.04 s.
+/// A datagram that comes from the peer before the drop ends is lost too. A full buffer of 7 MB takes 0.03 s.
 fn connect_only_to(socket: &tokio::net::UdpSocket, peer: SocketAddr) -> io::Result<()> {
     let socket = socket2::SockRef::from(socket);
     socket.connect(&peer.into())?;
+    // Only the peer adds datagrams now. The limit is for a peer that sends faster than this one reads.
+    drop_received(&socket, MOST_DROPPED)
+}
+
+/// Reads until the socket is empty. It fails after `most` reads, because a datagram that is left can come from any address.
+fn drop_received(socket: &socket2::Socket, most: usize) -> io::Result<()> {
     let mut start = [std::mem::MaybeUninit::uninit()];
-    // Only the peer adds datagrams now. The limit is for a peer that sends faster than this loop reads.
-    for _ in 0..socket.recv_buffer_size()? / BUFFER_OF_A_DATAGRAM {
+    for _ in 0..most {
         // Another error can come before the last datagram: Windows gives one for each that is longer than `start`.
         let read = socket.recv(&mut start);
         if read.is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock) {
-            break;
+            return Ok(());
         }
     }
-    Ok(())
+    Err(io::Error::other("the new socket is not empty"))
 }
 
 impl Drop for UdpSocket {
@@ -1646,6 +1652,19 @@ mod tests {
         socket.maybe_rebind()?;
         let first = first_of_a_stranger_and_the_peer(&socket, &peer).await?;
         assert_eq!(first, b"peer", "only the peer reaches the socket");
+        Ok(())
+    }
+
+    /// The last read of a drop shows that the socket is empty.
+    #[tokio::test]
+    async fn test_drop_received_fails_when_a_datagram_can_be_left() -> TestResult {
+        let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        stranger.send_to(b"before", socket.local_addr()?).await?;
+        timeout(SOON, socket.peek_from(&mut [0u8; 16])).await??;
+        let socket = socket2::SockRef::from(&socket);
+        drop_received(&socket, 1).expect_err("1 read does not show that the socket is empty");
+        drop_received(&socket, 1)?;
         Ok(())
     }
 
