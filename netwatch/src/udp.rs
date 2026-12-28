@@ -100,13 +100,24 @@ impl UdpSocket {
     /// The new socket has the local address and the peer of the old one, see [`Self::connect`].
     /// When this fails, the next use of the socket tries again.
     pub fn rebind(&self) -> io::Result<()> {
-        self.rebind_state(self.socket.write().unwrap())
+        self.rebind_state(self.socket.write().unwrap(), None)
     }
 
-    /// Rebinds the socket in `state`. The socket is broken after a rebind that failed.
-    fn rebind_state(&self, mut state: RwLockWriteGuard<'_, SocketState>) -> io::Result<()> {
-        let rebound = state.rebind(*self.peer.lock().unwrap());
+    /// Rebinds the socket in `state`, to `new_peer` or else to the peer that it has. The socket is broken after a
+    /// rebind that failed, and it keeps its peer.
+    fn rebind_state(
+        &self,
+        mut state: RwLockWriteGuard<'_, SocketState>,
+        new_peer: Option<SocketAddr>,
+    ) -> io::Result<()> {
+        let mut peer = self.peer.lock().unwrap();
+        let wanted = new_peer.or(*peer);
+        let rebound = state.rebind(wanted);
         self.set_broken(rebound.is_err());
+        if rebound.is_ok() {
+            *peer = wanted;
+        }
+        drop(peer);
         drop(state);
         rebound?;
         self.wake_all();
@@ -191,15 +202,25 @@ impl UdpSocket {
     /// `addr`.
     ///
     /// A rebind keeps this address. When the new socket cannot connect to it, the
-    /// rebind fails.
+    /// rebind fails. A `connect` that works opens a socket whose rebind failed, also
+    /// with another address, but it does not open one that [`Self::close`] closed.
     pub fn connect(&self, addr: SocketAddr) -> io::Result<()> {
         trace!(%addr, "connecting");
+        if self.rebind_broken(Some(addr))? {
+            return Ok(());
+        }
         let guard = self.socket.read().unwrap();
         let (socket_tokio, _state) = guard.try_get_connected()?;
 
         let mut peer = self.peer.lock().unwrap();
         let sock_ref = socket2::SockRef::from(&socket_tokio);
-        sock_ref.connect(&socket2::SockAddr::from(addr))?;
+        if let Err(err) = sock_ref.connect(&socket2::SockAddr::from(addr)) {
+            // The system can end the connection to the old peer before it tries the new one.
+            if peer.is_some() {
+                self.mark_broken();
+            }
+            return Err(err);
+        }
         *peer = Some(addr);
 
         Ok(())
@@ -313,8 +334,13 @@ impl UdpSocket {
     ///
     /// Returns an error if the rebind is needed, but failed.
     fn maybe_rebind(&self) -> io::Result<()> {
+        self.rebind_broken(None).map(|_| ())
+    }
+
+    /// Rebinds the socket if it is broken, see [`Self::rebind_state`], and returns whether it did.
+    fn rebind_broken(&self, new_peer: Option<SocketAddr>) -> io::Result<bool> {
         if !self.is_broken() {
-            return Ok(());
+            return Ok(false);
         }
 
         let guard = self.socket.write().unwrap_or_else(|e| e.into_inner());
@@ -322,10 +348,10 @@ impl UdpSocket {
         // Re-check after acquiring the write lock — another caller may have
         // already completed the rebind while we were waiting.
         if !self.is_broken() {
-            return Ok(());
+            return Ok(false);
         }
 
-        self.rebind_state(guard)
+        self.rebind_state(guard, new_peer).map(|()| true)
     }
 
     /// Polls for the open socket, for a receiver, and rebinds a broken one first.
@@ -953,15 +979,16 @@ impl SocketState {
 
 /// Connects a new socket to `peer`, and drops what it received before: that can come from any address.
 ///
-/// A datagram that the peer sent before the socket was connected is lost too. A full buffer of 7 MB takes 0.04 s.
+/// A datagram that comes from the peer before the drop ends is lost too. A full buffer of 7 MB takes 0.04 s.
 fn connect_only_to(socket: &tokio::net::UdpSocket, peer: SocketAddr) -> io::Result<()> {
     let socket = socket2::SockRef::from(socket);
     socket.connect(&peer.into())?;
-    // Windows gives an error for a datagram that is longer than the buffer.
-    let mut longest = vec![std::mem::MaybeUninit::uninit(); u16::MAX.into()];
+    let mut start = [std::mem::MaybeUninit::uninit()];
     // Only the peer adds datagrams now. The limit is for a peer that sends faster than this loop reads.
     for _ in 0..socket.recv_buffer_size()? / BUFFER_OF_A_DATAGRAM {
-        if socket.recv(&mut longest).is_err() {
+        // Another error can come before the last datagram: Windows gives one for each that is longer than `start`.
+        let read = socket.recv(&mut start);
+        if read.is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock) {
             break;
         }
     }
@@ -1489,10 +1516,49 @@ mod tests {
         let socket = UdpSocket::bind_local(IpFamily::V4, 0)?;
         socket.connect(peer.local_addr()?)?;
         let wrong_family = SocketAddr::new(IpFamily::V6.local_addr(), 9);
-        socket.connect(wrong_family).expect_err("an IPv4 socket");
-        socket.rebind()?;
-        let first = first_of_a_stranger_and_the_peer(&socket, &peer).await?;
-        assert_eq!(first, b"peer", "only the peer reaches the socket");
+        for (rebinds, why) in [(false, "the socket"), (true, "a rebind")] {
+            socket.connect(wrong_family).expect_err("an IPv4 socket");
+            if rebinds {
+                socket.rebind()?;
+            } else {
+                socket.maybe_rebind()?;
+            }
+            let first = first_of_a_stranger_and_the_peer(&socket, &peer).await?;
+            assert_eq!(first, b"peer", "{why}: only the peer reaches the socket");
+        }
+        Ok(())
+    }
+
+    /// A `connect` opens a socket whose rebind failed, with the new peer. When it fails, the socket keeps the old one.
+    #[tokio::test]
+    async fn test_connect_opens_a_broken_socket_with_the_new_peer() -> TestResult {
+        let old = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let new = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        for (opens, peer) in [(true, &new), (false, &old)] {
+            let (socket, holder) = before_a_failed_rebind()?;
+            socket.connect(old.local_addr()?)?;
+            socket.rebind().expect_err("the port is taken");
+            let held = (!opens).then_some(holder);
+            let connected = socket.connect(new.local_addr()?);
+            assert_eq!(connected.is_ok(), opens, "{connected:?}");
+            assert_eq!(socket.is_closed(), !opens, "opens: {opens}");
+            drop(held);
+            socket.maybe_rebind()?;
+            let first = first_of_a_stranger_and_the_peer(&socket, peer).await?;
+            assert_eq!(first, b"peer", "opens: {opens}, only the peer reaches it");
+        }
+        Ok(())
+    }
+
+    /// A `connect` does not open a socket that its owner closed.
+    #[tokio::test]
+    async fn test_connect_does_not_open_a_closed_socket() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let socket = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        socket.close().await;
+        let connected = socket.connect(peer.local_addr()?);
+        connected.expect_err("the socket is closed");
+        assert!(socket.is_closed(), "a connect opened a closed socket");
         Ok(())
     }
 
@@ -1524,6 +1590,30 @@ mod tests {
             stranger.send_to(b"before", socket.local_addr()?).await?;
         }
         timeout(SOON, socket.peek_from(&mut [0u8; 16])).await??;
+        connect_only_to(&socket, peer.local_addr()?)?;
+        peer.send_to(b"peer", socket.local_addr()?).await?;
+        let mut buffer = [0u8; 16];
+        let count = timeout(SOON, socket.recv(&mut buffer)).await??;
+        assert_eq!(&buffer[..count], b"peer");
+        Ok(())
+    }
+
+    /// An error that waits at the socket does not end the drop before the socket is empty.
+    ///
+    /// Only Linux keeps such an error through a `connect`: macOS returns it from the `connect`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_connect_only_to_drops_what_is_behind_an_error() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        stranger.send_to(b"before", socket.local_addr()?).await?;
+        timeout(SOON, socket.peek_from(&mut [0u8; 16])).await??;
+        // A port with no listener: the answer of the send is the error of the next receive.
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        socket.connect(closed).await?;
+        socket.send(b"void").await?;
+        timeout(SOON, socket.ready(tokio::io::Interest::ERROR)).await??;
         connect_only_to(&socket, peer.local_addr()?)?;
         peer.send_to(b"peer", socket.local_addr()?).await?;
         let mut buffer = [0u8; 16];
