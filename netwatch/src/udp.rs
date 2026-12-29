@@ -4,9 +4,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, atomic::AtomicBool,
-    },
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, TryLockError, atomic::AtomicBool},
     task::{Context, Poll, Wake, Waker},
 };
 
@@ -141,7 +139,24 @@ impl UdpSocket {
     /// The new socket has the local address and the peer of the old one, see [`Self::connect`].
     /// When this fails, the next use of the socket tries again.
     pub fn rebind(&self) -> io::Result<()> {
-        self.rebind_state(self.socket.write().unwrap(), None)
+        self.change(|state| self.rebind_state(state, None))
+    }
+
+    /// Runs `change` with the lock of the socket. Each change goes through here, but for the one of the drop.
+    ///
+    /// A sender and a receiver that find the lock taken wait for a wake, whatever the change did. It comes when the
+    /// lock is free, so their next poll finds it free. A receiver of a socket that is broken waits for the open one.
+    fn change<T>(&self, change: impl FnOnce(&mut SocketState) -> T) -> T {
+        let mut state = self.socket.write().unwrap_or_else(|e| e.into_inner());
+        let changed = change(&mut state);
+        let is_broken = self.is_broken();
+        drop(state);
+        if is_broken {
+            self.senders.wake_by_ref();
+        } else {
+            self.wake_all();
+        }
+        changed
     }
 
     /// Rebinds the socket in `state`, to `new_peer` or else to the peer that it has. The socket is broken after a
@@ -151,7 +166,7 @@ impl UdpSocket {
     /// with the error. A receiver waits for the open socket.
     fn rebind_state(
         &self,
-        mut state: RwLockWriteGuard<'_, SocketState>,
+        state: &mut SocketState,
         new_peer: Option<SocketAddr>,
     ) -> io::Result<()> {
         let mut peer = self.peer.lock().unwrap();
@@ -160,13 +175,6 @@ impl UdpSocket {
         self.set_broken(rebound.is_err());
         if rebound.is_ok() {
             *peer = wanted;
-        }
-        drop(peer);
-        drop(state);
-        if rebound.is_ok() {
-            self.wake_all();
-        } else {
-            self.senders.wake_by_ref();
         }
         rebound
     }
@@ -282,12 +290,10 @@ impl UdpSocket {
     ///
     /// No use of the socket opens it again. Only a call of [`Self::rebind`] does.
     pub async fn close(&self) {
-        let socket = {
-            let mut state = self.socket.write().unwrap();
+        let socket = self.change(|state| {
             self.set_broken(false);
             state.close()
-        };
-        self.wake_all();
+        });
         if let Some((sock, _)) = socket {
             let std_sock = sock.into_std();
             let res = tokio::runtime::Handle::current()
@@ -383,15 +389,21 @@ impl UdpSocket {
             return Ok(false);
         }
 
-        let guard = self.socket.write().unwrap_or_else(|e| e.into_inner());
+        self.change(|state| self.rebind_if_broken(state, new_peer))
+    }
 
+    fn rebind_if_broken(
+        &self,
+        state: &mut SocketState,
+        new_peer: Option<SocketAddr>,
+    ) -> io::Result<bool> {
         // Re-check after acquiring the write lock — another caller may have
         // already completed the rebind while we were waiting.
         if !self.is_broken() {
             return Ok(false);
         }
 
-        self.rebind_state(guard, new_peer).map(|()| true)
+        self.rebind_state(state, new_peer).map(|()| true)
     }
 
     /// Polls for the open socket, for a receiver, and rebinds a broken one first.
@@ -1857,6 +1869,56 @@ mod tests {
         let wakes = two_senders_at_the_lock(&socket)?;
         socket.wake_all();
         assert_each_is_awake(&wakes);
+        Ok(())
+    }
+
+    /// A task that waits for the socket, and how it finds the lock when it is woken.
+    #[derive(Debug)]
+    struct AtTheLock {
+        socket: Arc<UdpSocket>,
+        found_free: Mutex<Vec<bool>>,
+    }
+
+    impl std::task::Wake for AtTheLock {
+        fn wake(self: Arc<Self>) {
+            let is_free = self.socket.socket.try_read().is_ok();
+            self.found_free.lock().unwrap().push(is_free);
+        }
+    }
+
+    impl AtTheLock {
+        fn new(socket: &Arc<UdpSocket>) -> Arc<Self> {
+            Arc::new(Self {
+                socket: socket.clone(),
+                found_free: Mutex::default(),
+            })
+        }
+    }
+
+    /// A second caller waits for the lock of a socket that breaks. The first caller has opened the socket when it gets
+    /// the lock, so it has nothing to do. A sender and a receiver that found the lock taken by it do not sleep: they are
+    /// woken, and the lock is free then.
+    #[tokio::test]
+    async fn test_a_change_with_nothing_to_do_wakes_who_found_the_lock_taken() -> TestResult {
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let (sender, receiver) = (AtTheLock::new(&socket), AtTheLock::new(&socket));
+        let mut receive = Box::pin(async { socket.recv_from(&mut [0u8; 16]).await });
+
+        let rebound = socket.change(|state| {
+            let waker = Waker::from(sender.clone());
+            let writable = socket.poll_writable(&mut Context::from_waker(&waker));
+            assert!(writable.is_pending(), "the sender finds the lock free");
+            let waker = Waker::from(receiver.clone());
+            let received = receive.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(received.is_pending(), "the receiver finds the lock free");
+            socket.rebind_if_broken(state, None)
+        })?;
+
+        assert!(!rebound, "the socket was not broken");
+        for (name, task) in [("sender", sender), ("receiver", receiver)] {
+            let found_free = task.found_free.lock().unwrap().clone();
+            assert_eq!(found_free, [true], "the {name}: 1 wake, with the lock free");
+        }
         Ok(())
     }
 
