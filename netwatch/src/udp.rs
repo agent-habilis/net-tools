@@ -4,10 +4,8 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, atomic::AtomicBool,
-    },
-    task::{Context, Poll},
+    sync::{Arc, Mutex, RwLockReadGuard, atomic::AtomicBool},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use atomic_waker::AtomicWaker;
@@ -15,22 +13,25 @@ use noq_udp::Transmit;
 use tokio::io::Interest;
 use tracing::{debug, trace, warn};
 
+use self::lock::ChangeLock;
 use super::IpFamily;
+
+mod lock;
 
 /// Wrapper around a tokio UDP socket.
 ///
 /// One task at a time can wait to receive on the socket: as with `poll_recv_ready` of tokio, only the waker of the last
-/// poll that waits is woken.
+/// poll that waits is woken. Many tasks can wait to send, and each one is woken.
 #[derive(Debug)]
 pub struct UdpSocket {
-    socket: RwLock<SocketState>,
+    socket: ChangeLock<SocketState>,
     /// The address of the last [`Self::connect`] that worked.
     peer: Mutex<Option<SocketAddr>>,
     /// The receiver that waits for a datagram.
     recv_waker: AtomicWaker,
     /// The receiver that ended with an error, for the time when the socket is open again.
     reopen_waker: AtomicWaker,
-    send_waker: AtomicWaker,
+    senders: Arc<WaitingSenders>,
     /// Set to true, when an error occurred, that means we need to rebind the socket.
     is_broken: AtomicBool,
 }
@@ -42,6 +43,46 @@ const SOCKET_BUFFER_SIZE: usize = 7 << 20;
 /// The most datagrams that a new socket drops. A full buffer has less than a tenth of them, and so many reads
 /// take about 0.5 s with the lock of the socket.
 const MOST_DROPPED: usize = 1 << 19;
+
+/// The tasks that wait to send. A socket can have many senders, but tokio keeps 1 waker for them: this one.
+#[derive(Debug, Default)]
+struct WaitingSenders(Mutex<Vec<Waker>>);
+
+impl WaitingSenders {
+    fn register(&self, waker: &Waker) {
+        let mut waiting = self.0.lock().unwrap();
+        if !waiting.iter().any(|known| known.will_wake(waker)) {
+            waiting.push(waker.clone());
+        }
+    }
+
+    /// Polls `ready` with the waker that wakes all senders. The task of `cx` is one of them while it waits.
+    fn poll<T>(
+        self: &Arc<Self>,
+        cx: &Context<'_>,
+        mut ready: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        let all = Waker::from(self.clone());
+        let mut all = Context::from_waker(&all);
+        if let Poll::Ready(ready) = ready(&mut all) {
+            return Poll::Ready(ready);
+        }
+        self.register(cx.waker());
+        // The write event can come before the register.
+        ready(&mut all)
+    }
+}
+
+impl Wake for WaitingSenders {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let waiting = std::mem::take(&mut *self.0.lock().unwrap());
+        waiting.into_iter().for_each(Waker::wake);
+    }
+}
 
 impl UdpSocket {
     /// Bind only Ipv4 on any interface.
@@ -101,14 +142,35 @@ impl UdpSocket {
     /// The new socket has the local address and the peer of the old one, see [`Self::connect`].
     /// When this fails, the next use of the socket tries again.
     pub fn rebind(&self) -> io::Result<()> {
-        self.rebind_state(self.socket.write().unwrap(), None)
+        self.change(|state| self.rebind_state(state, None))
+    }
+
+    /// Runs `change` with the lock of the socket. Each change goes through here.
+    ///
+    /// A sender and a receiver that find the lock taken wait for a wake, whatever the change did. It comes when the
+    /// lock is free, so their next poll finds it free. A receiver of a socket that is broken waits for the open one.
+    fn change<T>(&self, change: impl FnOnce(&mut SocketState) -> T) -> T {
+        let (changed, _) = self.socket.change(
+            |state| (change(state), self.is_broken()),
+            |(_, is_broken)| {
+                if *is_broken {
+                    self.senders.wake_by_ref();
+                } else {
+                    self.wake_all();
+                }
+            },
+        );
+        changed
     }
 
     /// Rebinds the socket in `state`, to `new_peer` or else to the peer that it has. The socket is broken after a
     /// rebind that failed, and it keeps its peer.
+    ///
+    /// Each sender that waits is woken, also after a rebind that failed: its next poll rebinds the socket, or ends
+    /// with the error. A receiver waits for the open socket.
     fn rebind_state(
         &self,
-        mut state: RwLockWriteGuard<'_, SocketState>,
+        state: &mut SocketState,
         new_peer: Option<SocketAddr>,
     ) -> io::Result<()> {
         let mut peer = self.peer.lock().unwrap();
@@ -118,22 +180,18 @@ impl UdpSocket {
         if rebound.is_ok() {
             *peer = wanted;
         }
-        drop(peer);
-        drop(state);
-        rebound?;
-        self.wake_all();
-        Ok(())
+        rebound
     }
 
     fn bind_raw(addr: impl Into<SocketAddr>) -> io::Result<Self> {
         let socket = SocketState::bind(addr.into())?;
 
         Ok(UdpSocket {
-            socket: RwLock::new(socket),
+            socket: ChangeLock::new(socket),
             peer: Mutex::new(None),
             recv_waker: AtomicWaker::default(),
             reopen_waker: AtomicWaker::default(),
-            send_waker: AtomicWaker::default(),
+            senders: Arc::default(),
             is_broken: AtomicBool::new(false),
         })
     }
@@ -213,7 +271,7 @@ impl UdpSocket {
         if self.rebind_broken(Some(addr))? {
             return Ok(());
         }
-        let guard = self.socket.read().unwrap();
+        let guard = self.socket.read();
         let (socket_tokio, _state) = guard.try_get_connected()?;
 
         let mut peer = self.peer.lock().unwrap();
@@ -226,7 +284,7 @@ impl UdpSocket {
 
     /// Returns the local address of this socket.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        let guard = self.socket.read().unwrap();
+        let guard = self.socket.read();
         let (socket, _state) = guard.try_get_connected()?;
 
         socket.local_addr()
@@ -236,12 +294,10 @@ impl UdpSocket {
     ///
     /// No use of the socket opens it again. Only a call of [`Self::rebind`] does.
     pub async fn close(&self) {
-        let socket = {
-            let mut state = self.socket.write().unwrap();
+        let socket = self.change(|state| {
             self.set_broken(false);
             state.close()
-        };
-        self.wake_all();
+        });
         if let Some((sock, _)) = socket {
             let std_sock = sock.into_std();
             let res = tokio::runtime::Handle::current()
@@ -258,7 +314,7 @@ impl UdpSocket {
 
     /// Check if this socket is closed.
     pub fn is_closed(&self) -> bool {
-        self.socket.read().unwrap().is_closed()
+        self.socket.read().is_closed()
     }
 
     /// Handle potential read errors, updating internal state.
@@ -292,40 +348,16 @@ impl UdpSocket {
         }
     }
 
-    /// Try to get a read lock for the sockets, but don't block for trying to acquire it.
-    fn poll_read_socket(
-        &self,
-        waker: &AtomicWaker,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<RwLockReadGuard<'_, SocketState>> {
-        let guard = match self.socket.try_read() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(e)) => panic!("socket lock poisoned: {e}"),
-            Err(TryLockError::WouldBlock) => {
-                waker.register(cx.waker());
-
-                match self.socket.try_read() {
-                    Ok(guard) => {
-                        // we're actually fine, no need to cause a spurious wakeup
-                        waker.take();
-                        guard
-                    }
-                    Err(TryLockError::Poisoned(e)) => panic!("socket lock poisoned: {e}"),
-                    Err(TryLockError::WouldBlock) => {
-                        // Ok fine, we registered our waker, the lock is really closed,
-                        // we can return pending.
-                        return Poll::Pending;
-                    }
-                }
-            }
-        };
-        Poll::Ready(guard)
+    /// Polls for the lock of the socket, for a sender.
+    fn poll_send_socket(&self, cx: &Context<'_>) -> Poll<RwLockReadGuard<'_, SocketState>> {
+        self.socket
+            .poll_read(|waker| self.senders.register(waker), cx)
     }
 
     fn wake_all(&self) {
         self.recv_waker.wake();
         self.reopen_waker.wake();
-        self.send_waker.wake();
+        self.senders.wake_by_ref();
     }
 
     /// Checks if the socket needs a rebind, and if so does it.
@@ -341,15 +373,21 @@ impl UdpSocket {
             return Ok(false);
         }
 
-        let guard = self.socket.write().unwrap_or_else(|e| e.into_inner());
+        self.change(|state| self.rebind_if_broken(state, new_peer))
+    }
 
+    fn rebind_if_broken(
+        &self,
+        state: &mut SocketState,
+        new_peer: Option<SocketAddr>,
+    ) -> io::Result<bool> {
         // Re-check after acquiring the write lock — another caller may have
         // already completed the rebind while we were waiting.
         if !self.is_broken() {
             return Ok(false);
         }
 
-        self.rebind_state(guard, new_peer).map(|()| true)
+        self.rebind_state(state, new_peer).map(|()| true)
     }
 
     /// Polls for the open socket, for a receiver, and rebinds a broken one first.
@@ -363,7 +401,10 @@ impl UdpSocket {
             self.wake_receiver_when_open(cx);
             return Poll::Ready(Err(err));
         }
-        let guard = std::task::ready!(self.poll_read_socket(&self.recv_waker, cx));
+        let guard = std::task::ready!(
+            self.socket
+                .poll_read(|waker| self.recv_waker.register(waker), cx)
+        );
         if let Err(err) = guard.try_get_connected().map(|_| ()) {
             drop(guard);
             self.wake_receiver_when_open(cx);
@@ -390,14 +431,11 @@ impl UdpSocket {
                 return Poll::Ready(Err(err));
             }
 
-            let guard = std::task::ready!(self.poll_read_socket(&self.send_waker, cx));
+            let guard = std::task::ready!(self.poll_send_socket(cx));
             let (socket, _state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
-                Poll::Pending => {
-                    self.send_waker.register(cx.waker());
-                    return Poll::Pending;
-                }
+            match self.senders.poll(cx, |cx| socket.poll_send_ready(cx)) {
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
                 Poll::Ready(Err(err)) => {
                     if let Some(err) = self.handle_write_error(err) {
@@ -414,14 +452,8 @@ impl UdpSocket {
         loop {
             self.maybe_rebind()?;
 
-            let guard = match self.socket.try_read() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(e)) => {
-                    panic!("lock poisoned: {e:?}");
-                }
-                Err(TryLockError::WouldBlock) => {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "locked"));
-                }
+            let Some(guard) = self.socket.try_read() else {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "locked"));
             };
             let (socket, state) = guard.try_get_connected()?;
 
@@ -446,14 +478,11 @@ impl UdpSocket {
                 return Poll::Ready(Err(err));
             }
 
-            let guard = n0_future::ready!(self.poll_read_socket(&self.send_waker, cx));
+            let guard = n0_future::ready!(self.poll_send_socket(cx));
             let (socket, state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
-                Poll::Pending => {
-                    self.send_waker.register(cx.waker());
-                    return Poll::Pending;
-                }
+            match self.senders.poll(cx, |cx| socket.poll_send_ready(cx)) {
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) => {
                     let res =
                         socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
@@ -545,7 +574,7 @@ impl UdpSocket {
     ///
     /// Returns `false` on targets which employ e.g. the `IPV6_DONTFRAG` socket option.
     pub fn may_fragment(&self) -> bool {
-        let guard = self.socket.read().unwrap();
+        let guard = self.socket.read();
         guard.may_fragment()
     }
 
@@ -555,7 +584,7 @@ impl UdpSocket {
     /// This is 1 if the platform doesn't support GSO. Subject to change if errors are detected
     /// while using GSO.
     pub fn max_gso_segments(&self) -> NonZeroUsize {
-        let guard = self.socket.read().unwrap();
+        let guard = self.socket.read();
         guard.max_gso_segments()
     }
 
@@ -564,7 +593,7 @@ impl UdpSocket {
     ///
     /// Returns 1 if the platform doesn't support GRO.
     pub fn gro_segments(&self) -> NonZeroUsize {
-        let guard = self.socket.read().unwrap();
+        let guard = self.socket.read();
         guard.gro_segments()
     }
 }
@@ -714,15 +743,15 @@ impl Future for SendFut<'_, '_> {
                 return Poll::Ready(Err(err));
             }
 
-            let guard =
-                n0_future::ready!(self.socket.poll_read_socket(&self.socket.send_waker, cx));
+            let guard = n0_future::ready!(self.socket.poll_send_socket(cx));
             let (socket, _state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
-                Poll::Pending => {
-                    self.socket.send_waker.register(cx.waker());
-                    return Poll::Pending;
-                }
+            match self
+                .socket
+                .senders
+                .poll(cx, |cx| socket.poll_send_ready(cx))
+            {
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) => {
                     let res = socket.try_send(self.buffer);
                     if let Err(err) = res {
@@ -764,15 +793,15 @@ impl Future for SendToFut<'_, '_> {
                 return Poll::Ready(Err(err));
             }
 
-            let guard =
-                n0_future::ready!(self.socket.poll_read_socket(&self.socket.send_waker, cx));
+            let guard = n0_future::ready!(self.socket.poll_send_socket(cx));
             let (socket, _state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
-                Poll::Pending => {
-                    self.socket.send_waker.register(cx.waker());
-                    return Poll::Pending;
-                }
+            match self
+                .socket
+                .senders
+                .poll(cx, |cx| socket.poll_send_ready(cx))
+            {
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) => {
                     let res = socket.try_send_to(self.buffer, self.to);
                     if let Err(err) = res {
@@ -1000,10 +1029,10 @@ fn drop_received(socket: &socket2::Socket, most: usize) -> io::Result<()> {
 
 impl Drop for UdpSocket {
     fn drop(&mut self) {
-        if let Some((socket, _)) = self.socket.write().unwrap().close()
+        if let Some((socket, _)) = self.socket.get_mut().close()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            // No wakeup after dropping write lock here, since we're getting dropped.
+            // No wakeup here, since we're getting dropped.
             // this will be empty if `close` was called before
             let std_sock = socket.into_std();
             handle.spawn_blocking(move || {
@@ -1075,8 +1104,7 @@ impl UdpSender {
             // If .writable() fails, propagate the error
             result?;
 
-            let guard =
-                n0_future::ready!(this.socket.poll_read_socket(&this.socket.send_waker, cx));
+            let guard = n0_future::ready!(this.socket.poll_send_socket(cx));
             let (socket, state) = guard.try_get_connected()?;
             let result = socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
 
@@ -1096,16 +1124,11 @@ impl UdpSender {
     pub fn try_send(&self, transmit: &noq_udp::Transmit) -> io::Result<()> {
         self.socket.maybe_rebind()?;
 
-        match self.socket.socket.try_read() {
-            Ok(guard) => {
-                let (socket, state) = guard.try_get_connected()?;
-                socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit))
-            }
-            Err(TryLockError::Poisoned(e)) => panic!("socket lock poisoned: {e}"),
-            Err(TryLockError::WouldBlock) => {
-                Err(io::Error::new(io::ErrorKind::WouldBlock, "locked"))
-            }
-        }
+        let Some(guard) = self.socket.socket.try_read() else {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "locked"));
+        };
+        let (socket, state) = guard.try_get_connected()?;
+        socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit))
     }
 }
 
@@ -1125,15 +1148,15 @@ impl Future for SendFutNoq<'_, '_> {
                 return Poll::Ready(Err(err));
             }
 
-            let guard =
-                n0_future::ready!(self.socket.poll_read_socket(&self.socket.send_waker, cx));
+            let guard = n0_future::ready!(self.socket.poll_send_socket(cx));
             let (socket, state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
-                Poll::Pending => {
-                    self.socket.send_waker.register(cx.waker());
-                    return Poll::Pending;
-                }
+            match self
+                .socket
+                .senders
+                .poll(cx, |cx| socket.poll_send_ready(cx))
+            {
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) => {
                     let res = socket.try_io(Interest::WRITABLE, || {
                         state.send(socket.into(), self.transmit)
@@ -1321,9 +1344,12 @@ mod tests {
         let holder = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let socket = UdpSocket::bind_local(IpFamily::V4, 0)?;
         // The port can go to another socket between the close and the bind of a rebind.
-        if let SocketState::Connected { addr, .. } = &mut *socket.socket.write().unwrap() {
-            *addr = holder.local_addr()?;
-        }
+        let taken = holder.local_addr()?;
+        socket.change(|state| {
+            if let SocketState::Connected { addr, .. } = state {
+                *addr = taken;
+            }
+        });
         Ok((socket, holder))
     }
 
@@ -1497,6 +1523,31 @@ mod tests {
         Ok(())
     }
 
+    /// A receive that waits does not end when a rebind fails. It has the next datagram of the open socket.
+    #[tokio::test]
+    async fn test_a_receive_that_waits_does_not_end_when_a_rebind_fails() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let (socket, holder) = before_a_failed_rebind()?;
+        let (socket, addr) = (Arc::new(socket), holder.local_addr()?);
+        let receive = tokio::spawn({
+            let socket = socket.clone();
+            async move { socket.recv_from(&mut [0u8; 16]).await }
+        });
+        tokio::task::yield_now().await;
+        socket.rebind().expect_err("the port is taken");
+        tokio::task::yield_now().await;
+        assert!(
+            !receive.is_finished(),
+            "the receive ended: {:?}",
+            receive.await?
+        );
+        drop(holder);
+        socket.send_to(b"ping", peer.local_addr()?).await?;
+        peer.send_to(b"pong", addr).await?;
+        assert_eq!(timeout(SOON, receive).await???, (4, peer.local_addr()?));
+        Ok(())
+    }
+
     /// A receive that ends with an error does not take the wake of a receiver that waits.
     #[tokio::test]
     async fn test_waiting_receiver_is_woken_after_the_error_of_another() -> TestResult {
@@ -1616,7 +1667,7 @@ mod tests {
                 }
             });
             let connected = {
-                let state = socket.socket.read().unwrap();
+                let state = socket.socket.read();
                 state.try_get_connected()?.0.peer_addr()?
             };
             let kept = *socket.peer.lock().unwrap();
@@ -1653,6 +1704,216 @@ mod tests {
         let first = first_of_a_stranger_and_the_peer(&socket, &peer).await?;
         assert_eq!(first, b"peer", "only the peer reaches the socket");
         Ok(())
+    }
+
+    /// Counts the wakes of a task.
+    #[derive(Default)]
+    struct Wakes(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl Wakes {
+        fn count(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// 2 senders of `socket` that wait, because the socket is not writable.
+    async fn two_waiting_senders(socket: &Arc<UdpSocket>) -> TestResult<[Arc<Wakes>; 2]> {
+        // The first write event of the socket is over when it is writable.
+        timeout(SOON, std::future::poll_fn(|cx| socket.poll_writable(cx))).await??;
+        {
+            let guard = socket.socket.read();
+            let (socket, _state) = guard.try_get_connected()?;
+            let full: io::Result<()> =
+                socket.try_io(Interest::WRITABLE, || Err(io::ErrorKind::WouldBlock.into()));
+            full.expect_err("the socket is not writable now");
+        }
+        Ok(two_pending_senders(socket, socket.local_addr()?))
+    }
+
+    fn two_pending_senders(socket: &Arc<UdpSocket>, destination: SocketAddr) -> [Arc<Wakes>; 2] {
+        let wakes = [Arc::new(Wakes::default()), Arc::new(Wakes::default())];
+        let transmit = Transmit {
+            destination,
+            ecn: None,
+            contents: b"hello",
+            segment_size: None,
+            src_ip: None,
+        };
+        for wakes in &wakes {
+            let mut sender = Box::pin(socket.clone().create_sender());
+            let waker = std::task::Waker::from(wakes.clone());
+            let sent = sender
+                .as_mut()
+                .poll_send(&transmit, &mut Context::from_waker(&waker));
+            assert!(sent.is_pending(), "the sender waits");
+        }
+        wakes
+    }
+
+    fn assert_each_is_awake(wakes: &[Arc<Wakes>; 2]) {
+        for (index, wakes) in wakes.iter().enumerate() {
+            assert!(wakes.count() > 0, "sender {index} sleeps");
+        }
+    }
+
+    /// A socket has a sender for each connection, and each one that waits can send when the socket is open again.
+    #[tokio::test]
+    async fn test_each_waiting_sender_is_woken_when_the_socket_is_open_again() -> TestResult {
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let wakes = two_waiting_senders(&socket).await?;
+        socket.rebind()?;
+        assert_each_is_awake(&wakes);
+        Ok(())
+    }
+
+    /// A sender does not wait for a socket that is broken: its next poll opens the socket, or ends with the error.
+    #[tokio::test]
+    async fn test_each_waiting_sender_is_woken_when_a_rebind_fails() -> TestResult {
+        let (socket, _holder) = before_a_failed_rebind()?;
+        let socket = Arc::new(socket);
+        let wakes = two_waiting_senders(&socket).await?;
+        socket.rebind().expect_err("the port is taken");
+        assert_each_is_awake(&wakes);
+        Ok(())
+    }
+
+    /// The same for a sender that finds the lock taken by the rebind that fails.
+    #[tokio::test]
+    async fn test_each_sender_at_the_lock_of_a_rebind_that_fails_is_woken() -> TestResult {
+        let (socket, _holder) = before_a_failed_rebind()?;
+        let socket = Arc::new(socket);
+        let destination = socket.local_addr()?;
+        let (wakes, rebound) = socket.change(|state| {
+            let wakes = two_pending_senders(&socket, destination);
+            (wakes, socket.rebind_state(state, None))
+        });
+        rebound.expect_err("the port is taken");
+        assert_each_is_awake(&wakes);
+        Ok(())
+    }
+
+    /// The same for the write event of the system. On Linux a new size of the send buffer gives one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_each_waiting_sender_is_woken_when_the_socket_is_writable() -> TestResult {
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let wakes = two_waiting_senders(&socket).await?;
+        {
+            let guard = socket.socket.read();
+            let (socket, _state) = guard.try_get_connected()?;
+            socket2::SockRef::from(socket).set_send_buffer_size(SOCKET_BUFFER_SIZE)?;
+        }
+        let all_awake = timeout(SOON, async {
+            while wakes.iter().any(|wakes| wakes.count() == 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        if all_awake.await.is_err() {
+            panic!(
+                "wakes of the 2 senders: {:?}",
+                [wakes[0].count(), wakes[1].count()]
+            );
+        }
+        Ok(())
+    }
+
+    /// A sender that finds the lock of the socket taken goes on when the lock is free.
+    #[tokio::test]
+    async fn test_each_sender_that_finds_the_lock_taken_is_woken() -> TestResult {
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let destination = socket.local_addr()?;
+        let wakes = socket.change(|_| two_pending_senders(&socket, destination));
+        assert_each_is_awake(&wakes);
+        Ok(())
+    }
+
+    /// A task that waits for the socket, and how it finds the lock when it is woken.
+    #[derive(Debug)]
+    struct AtTheLock {
+        socket: Arc<UdpSocket>,
+        found_free: Mutex<Vec<bool>>,
+    }
+
+    impl std::task::Wake for AtTheLock {
+        fn wake(self: Arc<Self>) {
+            let is_free = self.socket.socket.try_read().is_some();
+            self.found_free.lock().unwrap().push(is_free);
+        }
+    }
+
+    impl AtTheLock {
+        fn new(socket: &Arc<UdpSocket>) -> Arc<Self> {
+            Arc::new(Self {
+                socket: socket.clone(),
+                found_free: Mutex::default(),
+            })
+        }
+    }
+
+    /// A second caller waits for the lock of a socket that breaks. The first caller has opened the socket when it gets
+    /// the lock, so it has nothing to do. A sender and a receiver that found the lock taken by it do not sleep: they are
+    /// woken, and the lock is free then.
+    #[tokio::test]
+    async fn test_a_change_with_nothing_to_do_wakes_who_found_the_lock_taken() -> TestResult {
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let (sender, receiver) = (AtTheLock::new(&socket), AtTheLock::new(&socket));
+        let mut receive = Box::pin(async { socket.recv_from(&mut [0u8; 16]).await });
+
+        let rebound = socket.change(|state| {
+            let waker = Waker::from(sender.clone());
+            let writable = socket.poll_writable(&mut Context::from_waker(&waker));
+            assert!(writable.is_pending(), "the sender finds the lock free");
+            let waker = Waker::from(receiver.clone());
+            let received = receive.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(received.is_pending(), "the receiver finds the lock free");
+            socket.rebind_if_broken(state, None)
+        })?;
+
+        assert!(!rebound, "the socket was not broken");
+        for (name, task) in [("sender", sender), ("receiver", receiver)] {
+            let found_free = task.found_free.lock().unwrap().clone();
+            assert_eq!(found_free, [true], "the {name}: 1 wake, with the lock free");
+        }
+        Ok(())
+    }
+
+    /// A write event that comes before the sender is in the list is not lost.
+    #[test]
+    fn test_a_write_event_before_the_register_is_seen() {
+        let senders = Arc::new(WaitingSenders::default());
+        let mut writable = false;
+        let polled = senders.poll(&Context::from_waker(Waker::noop()), |cx| {
+            if writable {
+                return Poll::Ready(());
+            }
+            writable = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        assert!(
+            polled.is_ready(),
+            "the sender waits for an event that is over"
+        );
+    }
+
+    /// A sender that polls again while it waits is in the list 1 time.
+    #[test]
+    fn test_a_sender_that_polls_again_is_woken_once() {
+        let senders = Arc::new(WaitingSenders::default());
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(wakes.clone());
+        for _ in 0..3 {
+            let polled: Poll<()> = senders.poll(&Context::from_waker(&waker), |_cx| Poll::Pending);
+            assert!(polled.is_pending());
+        }
+        senders.wake_by_ref();
+        assert_eq!(wakes.count(), 1);
     }
 
     /// The last read of a drop shows that the socket is empty.
@@ -1719,7 +1980,7 @@ mod tests {
         socket.connect(peer.local_addr()?)?;
         for _ in 0..2 {
             socket.rebind()?;
-            let state = socket.socket.read().unwrap();
+            let state = socket.socket.read();
             let SocketState::Connected { addr, .. } = &*state else {
                 panic!("the socket is closed");
             };
