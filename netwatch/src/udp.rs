@@ -146,6 +146,9 @@ impl UdpSocket {
 
     /// Rebinds the socket in `state`, to `new_peer` or else to the peer that it has. The socket is broken after a
     /// rebind that failed, and it keeps its peer.
+    ///
+    /// Each sender that waits is woken, also after a rebind that failed: its next poll rebinds the socket, or ends
+    /// with the error. A receiver waits for the open socket.
     fn rebind_state(
         &self,
         mut state: RwLockWriteGuard<'_, SocketState>,
@@ -160,9 +163,12 @@ impl UdpSocket {
         }
         drop(peer);
         drop(state);
-        rebound?;
-        self.wake_all();
-        Ok(())
+        if rebound.is_ok() {
+            self.wake_all();
+        } else {
+            self.senders.wake_by_ref();
+        }
+        rebound
     }
 
     fn bind_raw(addr: impl Into<SocketAddr>) -> io::Result<Self> {
@@ -1541,6 +1547,31 @@ mod tests {
         Ok(())
     }
 
+    /// A receive that waits does not end when a rebind fails. It has the next datagram of the open socket.
+    #[tokio::test]
+    async fn test_a_receive_that_waits_does_not_end_when_a_rebind_fails() -> TestResult {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let (socket, holder) = before_a_failed_rebind()?;
+        let (socket, addr) = (Arc::new(socket), holder.local_addr()?);
+        let receive = tokio::spawn({
+            let socket = socket.clone();
+            async move { socket.recv_from(&mut [0u8; 16]).await }
+        });
+        tokio::task::yield_now().await;
+        socket.rebind().expect_err("the port is taken");
+        tokio::task::yield_now().await;
+        assert!(
+            !receive.is_finished(),
+            "the receive ended: {:?}",
+            receive.await?
+        );
+        drop(holder);
+        socket.send_to(b"ping", peer.local_addr()?).await?;
+        peer.send_to(b"pong", addr).await?;
+        assert_eq!(timeout(SOON, receive).await???, (4, peer.local_addr()?));
+        Ok(())
+    }
+
     /// A receive that ends with an error does not take the wake of a receiver that waits.
     #[tokio::test]
     async fn test_waiting_receiver_is_woken_after_the_error_of_another() -> TestResult {
@@ -1726,9 +1757,20 @@ mod tests {
                 socket.try_io(Interest::WRITABLE, || Err(io::ErrorKind::WouldBlock.into()));
             full.expect_err("the socket is not writable now");
         }
+        Ok(two_pending_senders(socket, socket.local_addr()?))
+    }
+
+    /// 2 senders of `socket` that wait, because a rebind has its lock.
+    fn two_senders_at_the_lock(socket: &Arc<UdpSocket>) -> TestResult<[Arc<Wakes>; 2]> {
+        let destination = socket.local_addr()?;
+        let _locked = socket.socket.write().unwrap();
+        Ok(two_pending_senders(socket, destination))
+    }
+
+    fn two_pending_senders(socket: &Arc<UdpSocket>, destination: SocketAddr) -> [Arc<Wakes>; 2] {
         let wakes = [Arc::new(Wakes::default()), Arc::new(Wakes::default())];
         let transmit = Transmit {
-            destination: socket.local_addr()?,
+            destination,
             ecn: None,
             contents: b"hello",
             segment_size: None,
@@ -1742,7 +1784,13 @@ mod tests {
                 .poll_send(&transmit, &mut Context::from_waker(&waker));
             assert!(sent.is_pending(), "the sender waits");
         }
-        Ok(wakes)
+        wakes
+    }
+
+    fn assert_each_is_awake(wakes: &[Arc<Wakes>; 2]) {
+        for (index, wakes) in wakes.iter().enumerate() {
+            assert!(wakes.count() > 0, "sender {index} sleeps");
+        }
     }
 
     /// A socket has a sender for each connection, and each one that waits can send when the socket is open again.
@@ -1751,9 +1799,29 @@ mod tests {
         let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
         let wakes = two_waiting_senders(&socket).await?;
         socket.rebind()?;
-        for (index, wakes) in wakes.iter().enumerate() {
-            assert!(wakes.count() > 0, "sender {index} sleeps");
-        }
+        assert_each_is_awake(&wakes);
+        Ok(())
+    }
+
+    /// A sender does not wait for a socket that is broken: its next poll opens the socket, or ends with the error.
+    #[tokio::test]
+    async fn test_each_waiting_sender_is_woken_when_a_rebind_fails() -> TestResult {
+        let (socket, _holder) = before_a_failed_rebind()?;
+        let socket = Arc::new(socket);
+        let wakes = two_waiting_senders(&socket).await?;
+        socket.rebind().expect_err("the port is taken");
+        assert_each_is_awake(&wakes);
+        Ok(())
+    }
+
+    /// The same for a sender that finds the lock taken by the rebind that fails.
+    #[tokio::test]
+    async fn test_each_sender_at_the_lock_of_a_rebind_that_fails_is_woken() -> TestResult {
+        let (socket, _holder) = before_a_failed_rebind()?;
+        let socket = Arc::new(socket);
+        let wakes = two_senders_at_the_lock(&socket)?;
+        socket.rebind().expect_err("the port is taken");
+        assert_each_is_awake(&wakes);
         Ok(())
     }
 
@@ -1786,28 +1854,9 @@ mod tests {
     #[tokio::test]
     async fn test_each_sender_that_finds_the_lock_taken_is_woken() -> TestResult {
         let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
-        let transmit = Transmit {
-            destination: socket.local_addr()?,
-            ecn: None,
-            contents: b"hello",
-            segment_size: None,
-            src_ip: None,
-        };
-        let wakes = [Arc::new(Wakes::default()), Arc::new(Wakes::default())];
-        let locked = socket.socket.write().unwrap();
-        for wakes in &wakes {
-            let waker = std::task::Waker::from(wakes.clone());
-            let mut sender = Box::pin(socket.clone().create_sender());
-            let sent = sender
-                .as_mut()
-                .poll_send(&transmit, &mut Context::from_waker(&waker));
-            assert!(sent.is_pending(), "the sender waits");
-        }
-        drop(locked);
+        let wakes = two_senders_at_the_lock(&socket)?;
         socket.wake_all();
-        for (index, wakes) in wakes.iter().enumerate() {
-            assert!(wakes.count() > 0, "sender {index} sleeps");
-        }
+        assert_each_is_awake(&wakes);
         Ok(())
     }
 
