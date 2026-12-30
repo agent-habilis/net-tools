@@ -32,7 +32,7 @@ pub enum Error {
 /// Maximum backoff between socket recreation attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Initial backoff, grown exponentially toward [`MAX_BACKOFF`] on repeated errors.
+/// Initial backoff, doubled toward [`MAX_BACKOFF`]. A socket that lived longer than that starts it again.
 const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 
 fn create_socket() -> std::io::Result<tokio::net::UnixStream> {
@@ -49,7 +49,7 @@ fn create_socket() -> std::io::Result<tokio::net::UnixStream> {
 impl RouteMonitor {
     pub(super) fn new(sender: mpsc::Sender<NetworkMessage>) -> Result<Self, Error> {
         let socket = create_socket()?;
-        let handle = tokio::task::spawn(run(socket, sender));
+        let handle = tokio::task::spawn(run(socket, create_socket, sender));
 
         Ok(RouteMonitor {
             _handle: AbortOnDropHandle::new(handle),
@@ -59,27 +59,41 @@ impl RouteMonitor {
 
 /// Reads routing messages and forwards interesting changes.
 ///
-/// Recreates the socket with backoff on error. Returns when the receiver is
-/// gone.
-async fn run(mut socket: tokio::net::UnixStream, sender: mpsc::Sender<NetworkMessage>) {
+/// Recreates the socket with `create` and with backoff on error. Returns when
+/// the receiver is gone.
+///
+/// Each new socket counts as a change. The caller reads the state after it
+/// created the first one.
+async fn run(
+    mut socket: tokio::net::UnixStream,
+    mut create: impl FnMut() -> std::io::Result<tokio::net::UnixStream>,
+    sender: mpsc::Sender<NetworkMessage>,
+) {
     trace!("AF_ROUTE monitor started");
 
     let mut buffer = vec![0u8; 2048];
     let mut backoff = INITIAL_BACKOFF;
+    let mut opened = time::Instant::now();
 
     loop {
-        if let Err(err) = socket.readable().await {
-            warn!("AF_ROUTE: error awaiting readable: {:?}", err);
-            socket = recreate_socket(&mut backoff).await;
-            continue;
-        }
-
-        match read_available(&socket, &mut buffer, &sender).await {
+        let read = match socket.readable().await {
+            Ok(()) => read_available(&socket, &mut buffer, &sender).await,
+            Err(err) => ControlFlow::Continue(Err(err)),
+        };
+        match read {
             ControlFlow::Break(()) => break,
-            ControlFlow::Continue(Ok(_read)) => backoff = INITIAL_BACKOFF,
+            ControlFlow::Continue(Ok(_read)) => {}
             ControlFlow::Continue(Err(err)) => {
                 warn!("AF_ROUTE: error reading: {:?}", err);
-                socket = recreate_socket(&mut backoff).await;
+                if opened.elapsed() > MAX_BACKOFF {
+                    backoff = INITIAL_BACKOFF;
+                }
+                socket = recreate_socket(&mut create, &mut backoff).await;
+                opened = time::Instant::now();
+                // A change from before this socket gives no message.
+                if sender.send(NetworkMessage::Change).await.is_err() {
+                    break;
+                }
             }
         }
     }
@@ -87,8 +101,8 @@ async fn run(mut socket: tokio::net::UnixStream, sender: mpsc::Sender<NetworkMes
 
 /// Drains all currently queued routing messages.
 ///
-/// Sends a [`NetworkMessage::Change`] for each batch with an interesting message
-/// and returns the number of messages read, or [`ControlFlow::Break`] once the
+/// Sends a [`NetworkMessage::Change`] for each batch with an interesting message,
+/// or that does not parse, and returns the number of messages read, or [`ControlFlow::Break`] once the
 /// receiver is gone.
 ///
 /// Drains with `try_read` until `WouldBlock`. Do not read via `AsyncRead::read`
@@ -111,17 +125,16 @@ async fn read_available(
                     buffer.resize(buffer.len() * 2, 0);
                 }
                 trace!("AF_ROUTE: read {} bytes", read);
-                match parse_rib(libc::NET_RT_DUMP, &buffer[..read]) {
-                    Ok(msgs) => {
-                        if contains_interesting_message(&msgs)
-                            && sender.send(NetworkMessage::Change).await.is_err()
-                        {
-                            return ControlFlow::Break(());
-                        }
-                    }
+                let counts = match parse_rib(libc::NET_RT_DUMP, &buffer[..read]) {
+                    Ok(msgs) => contains_interesting_message(&msgs),
                     Err(err) => {
                         warn!("AF_ROUTE: failed to parse rib: {:?}", err);
+                        // A message that nobody can read can be a change.
+                        true
                     }
+                };
+                if counts && sender.send(NetworkMessage::Change).await.is_err() {
+                    return ControlFlow::Break(());
                 }
             }
             // Fully drained; readiness is re-armed for the next message.
@@ -134,18 +147,16 @@ async fn read_available(
 }
 
 /// Recreates the socket, retrying with exponential backoff until it succeeds.
-async fn recreate_socket(backoff: &mut Duration) -> tokio::net::UnixStream {
+async fn recreate_socket(
+    create: &mut impl FnMut() -> std::io::Result<tokio::net::UnixStream>,
+    backoff: &mut Duration,
+) -> tokio::net::UnixStream {
     loop {
         time::sleep(*backoff).await;
-        match create_socket() {
-            Ok(socket) => {
-                *backoff = INITIAL_BACKOFF;
-                return socket;
-            }
-            Err(err) => {
-                warn!("AF_ROUTE: unable to recreate socket: {:?}", err);
-                *backoff = (*backoff * 2).min(MAX_BACKOFF);
-            }
+        *backoff = (*backoff * 2).min(MAX_BACKOFF);
+        match create() {
+            Ok(socket) => return socket,
+            Err(err) => warn!("AF_ROUTE: unable to recreate socket: {:?}", err),
         }
     }
 }
@@ -190,7 +201,171 @@ pub(super) fn is_interesting_message(msg: &WireMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use n0_watcher::Watcher;
+
+    use super::{super::actor::Actor, *};
+    use crate::interfaces::State;
+
+    /// A socket with a message in it, and its other end.
+    fn socket_with_a_message() -> (socket2::Socket, tokio::net::UnixStream) {
+        let (other_end, socket) =
+            socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::DGRAM, None)
+                .expect("socketpair");
+        other_end.send(&skipped_message()).expect("a place");
+        socket.set_nonblocking(true).expect("nonblocking");
+        let socket: std::os::unix::net::UnixStream = socket.into();
+        let socket = tokio::net::UnixStream::from_std(socket).expect("unixstream");
+        (other_end, socket)
+    }
+
+    /// Sockets that fail at once do not hold back the read of the state: the waits between them
+    /// grow past the debounce of the actor.
+    #[tokio::test]
+    async fn the_state_is_read_while_each_socket_fails() {
+        let (created, mut creations) = mpsc::unbounded_channel();
+        let monitor = |sender| {
+            let create = move || {
+                created.send(()).ok();
+                Ok(socket_that_fails())
+            };
+            let sockets = run(socket_that_fails(), create, sender);
+            Ok(RouteMonitor {
+                _handle: AbortOnDropHandle::new(tokio::task::spawn(sockets)),
+            })
+        };
+        let actor = Actor::start(monitor, async { State::fake() }).await;
+        let actor = actor.expect("the monitor starts");
+        let mut state = actor.state().watch();
+        let _requests = actor.subscribe();
+        let _actor = AbortOnDropHandle::new(tokio::task::spawn(actor.run()));
+
+        let sixth_socket = async {
+            for _ in 0..6 {
+                creations.recv().await.expect("the monitor runs");
+            }
+        };
+        tokio::select! {
+            read = state.updated() => assert!(read.is_ok(), "the actor stopped"),
+            () = sixth_socket => panic!("six sockets and no read of the state"),
+        }
+    }
+
+    /// The premise of the tests with [`socket_that_fails`].
+    #[tokio::test]
+    async fn the_first_read_of_a_socket_that_fails_is_a_reset() {
+        let socket = socket_that_fails();
+        let (sender, _receiver) = mpsc::channel(1);
+        socket.readable().await.expect("readable");
+
+        let read = read_available(&socket, &mut vec![0; 8], &sender).await;
+
+        let ControlFlow::Continue(Err(error)) = read else {
+            panic!("no error: {read:?}");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    /// A new socket gives one change, also when it has no message.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_socket_counts_as_a_change() {
+        let (quiet, _open) = tokio::net::UnixStream::pair().expect("socketpair");
+        let mut quiet = Some(quiet);
+        let create = move || Ok(quiet.take().expect("the second socket stays"));
+        let (sender, mut receiver) = mpsc::channel(16);
+        let _monitor =
+            AbortOnDropHandle::new(tokio::task::spawn(run(socket_that_fails(), create, sender)));
+
+        let limit = Duration::from_secs(60);
+        let first = time::timeout(limit, receiver.recv()).await;
+        assert!(
+            matches!(first, Ok(Some(NetworkMessage::Change))),
+            "no change"
+        );
+        let second = time::timeout(limit, receiver.recv()).await;
+        assert!(second.is_err(), "one change for one socket, not {second:?}");
+    }
+
+    /// The milliseconds between the first sockets of a monitor. Socket number `n` lives
+    /// `lives[n]` seconds: then its other end sends a message and goes.
+    async fn millis_between_sockets(lives: &'static [u64]) -> Vec<u128> {
+        let (created, mut creations) = mpsc::unbounded_channel();
+        let mut left = lives.iter();
+        let mut next = move || {
+            let (other_end, socket) = socket_with_a_message();
+            let life = left.next().copied().unwrap_or_default();
+            if life > 0 {
+                tokio::task::spawn(async move {
+                    time::sleep(Duration::from_secs(life)).await;
+                    // Only a message wakes the reader.
+                    other_end.send(&skipped_message()).expect("a place");
+                });
+            }
+            socket
+        };
+        let first = next();
+        let create = move || {
+            created.send(time::Instant::now()).ok();
+            Ok(next())
+        };
+        let (sender, _receiver) = mpsc::channel(16);
+        let mut last = time::Instant::now();
+        let _monitor = AbortOnDropHandle::new(tokio::task::spawn(run(first, create, sender)));
+
+        let mut millis = Vec::new();
+        for _ in lives {
+            let at = creations.recv().await.expect("the monitor runs");
+            millis.push((at - last).as_millis());
+            last = at;
+        }
+        millis
+    }
+
+    /// The time between two sockets that fail at once doubles, also when they give messages.
+    #[tokio::test(start_paused = true)]
+    async fn sockets_that_fail_at_once_are_created_with_a_growing_backoff() {
+        let millis = millis_between_sockets(&[0; 12]).await;
+
+        let grown = [
+            50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 30000, 30000,
+        ];
+        assert_eq!(millis, grown);
+    }
+
+    /// A socket that lived longer than the longest backoff starts it again.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_lived_long_resets_the_backoff() {
+        let millis = millis_between_sockets(&[0, 0, 29, 31, 0]).await;
+
+        assert_eq!(millis, [50, 100, 29_000 + 200, 31_000 + 50, 100]);
+    }
+
+    /// A socket that gives a message, and then its read fails: its other end is gone.
+    fn socket_that_fails() -> tokio::net::UnixStream {
+        socket_with_a_message().1
+    }
+
+    /// A message that does not parse can be a change, so it counts as one.
+    #[tokio::test]
+    async fn a_message_that_does_not_parse_counts_as_a_change() {
+        let (other_end, socket) =
+            socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::DGRAM, None)
+                .expect("socketpair");
+        // The message says that its length is 0.
+        other_end.send(&[0; 8]).expect("a place");
+        socket.set_nonblocking(true).expect("nonblocking");
+        let socket: std::os::unix::net::UnixStream = socket.into();
+        let socket = tokio::net::UnixStream::from_std(socket).expect("unixstream");
+        let (sender, mut receiver) = mpsc::channel(1);
+        socket.readable().await.expect("readable");
+
+        let read = read_available(&socket, &mut vec![0; 64], &sender).await;
+
+        assert!(matches!(read, ControlFlow::Continue(Ok(1))), "{read:?}");
+        assert!(
+            matches!(receiver.try_recv(), Ok(NetworkMessage::Change)),
+            "no change"
+        );
+    }
 
     /// A message [`parse_rib`] skips (wrong `rtm_version`), so it is read but
     /// yields no `Change`.
