@@ -35,7 +35,7 @@ pub(super) enum NetworkMessage {
     Change,
 }
 
-/// How often the state is read with no message, and a check for big jumps in wall time runs.
+/// How often the state is read with no message, and a check for a sleep of the system runs.
 ///
 /// It is the most time that a published state stays behind the system.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -52,8 +52,6 @@ const ACTOR_CHAN_CAPACITY: usize = 16;
 pub(super) struct Actor {
     /// Latest known interface state.
     interface_state: Watchable<State>,
-    /// Latest observed wall time.
-    wall_time: Instant,
     /// OS specific monitor.
     #[allow(dead_code)]
     route_monitor: RouteMonitor,
@@ -83,13 +81,11 @@ impl Actor {
         let (mon_sender, mon_receiver) = mpsc::channel(MON_CHAN_CAPACITY);
         let route_monitor = monitor(mon_sender)?;
         let interface_state = read.await;
-        let wall_time = Instant::now();
 
         let (actor_sender, actor_receiver) = mpsc::channel(ACTOR_CHAN_CAPACITY);
 
         Ok(Actor {
             interface_state: Watchable::new(interface_state),
-            wall_time,
             route_monitor,
             mon_receiver,
             actor_receiver,
@@ -106,11 +102,16 @@ impl Actor {
     }
 
     pub(super) async fn run(self) {
-        self.run_with(State::new).await
+        self.run_with(State::new, clock()).await
     }
 
-    /// Runs the actor. It reads the state with `read`.
-    async fn run_with<Read: Future<Output = State>>(mut self, read: impl Fn() -> Read) {
+    /// Runs the actor. It reads the state with `read` and finds a sleep of the system with `clock`.
+    async fn run_with<Read: Future<Output = State>>(
+        mut self,
+        read: impl Fn() -> Read,
+        clock: impl Fn() -> Duration,
+    ) {
+        let mut last_tick = clock();
         let mut pending_change = false;
         let debounce = time::sleep(DEBOUNCE);
         tokio::pin!(debounce);
@@ -125,11 +126,15 @@ impl Actor {
                 }
                 _ = poll.tick() => {
                     trace!("tick: poll");
-                    let time_jumped = self.check_wall_time_advance();
+                    let now = clock();
+                    let since_last_tick = now.saturating_sub(last_tick);
+                    last_tick = now;
+                    // The system probably just came out of a sleep.
+                    let slept = since_last_tick > POLL_INTERVAL * 3 / 2;
                     // The system can drop a message with no error, and messages with no pause move
                     // the debounce each time. A change that waits for the debounce keeps waiting:
                     // the state can show it later than its message comes.
-                    self.handle_potential_change(read().await, time_jumped);
+                    self.handle_potential_change(read().await, slept);
                 }
                 event = self.mon_receiver.recv() => {
                     match event {
@@ -161,13 +166,13 @@ impl Actor {
         }
     }
 
-    fn handle_potential_change(&mut self, mut new_state: State, time_jumped: bool) {
+    fn handle_potential_change(&mut self, mut new_state: State, slept: bool) {
         trace!("potential change");
 
         let old_state = &self.interface_state.get();
 
         // A read knows nothing of a sleep: the note of the last one stays until the next one.
-        new_state.last_unsuspend = if time_jumped {
+        new_state.last_unsuspend = if slept {
             Some(Instant::now())
         } else {
             old_state.last_unsuspend
@@ -180,20 +185,43 @@ impl Actor {
 
         self.interface_state.set(new_state).ok();
     }
+}
 
-    /// Reports whether wall time jumped more than 150%
-    /// of `POLL_INTERVAL`, indicating we probably just came out of sleep.
-    fn check_wall_time_advance(&mut self) -> bool {
-        let now = Instant::now();
-        let jumped = if let Some(elapsed) = now.checked_duration_since(self.wall_time) {
-            elapsed > POLL_INTERVAL * 3 / 2
-        } else {
-            false
+/// A clock that goes on while the system sleeps. `Instant` stands still then on these systems.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn clock() -> impl Fn() -> Duration {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+
+    || {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
         };
-
-        self.wall_time = now;
-        jumped
+        // SAFETY: `time` is a valid place for the answer.
+        let code = unsafe { libc::clock_gettime(CLOCK, &mut time) };
+        debug_assert_eq!(code, 0, "the system has this clock");
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
     }
+}
+
+/// The clock of the timers. Whether it goes on while the system sleeps depends on the system.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn clock() -> impl Fn() -> Duration {
+    let start = Instant::now();
+    move || start.elapsed()
 }
 
 #[cfg(all(test, not(any(posix_minimal, wasm_browser))))]
@@ -217,6 +245,7 @@ mod tests {
     struct System {
         state: Arc<Mutex<State>>,
         reads: Arc<AtomicUsize>,
+        slept: Arc<Mutex<Duration>>,
     }
 
     impl System {
@@ -224,6 +253,7 @@ mod tests {
             System {
                 state: Arc::new(Mutex::new(State::fake())),
                 reads: Arc::default(),
+                slept: Arc::default(),
             }
         }
 
@@ -234,6 +264,11 @@ mod tests {
 
         fn reads(&self) -> usize {
             self.reads.load(Ordering::Relaxed)
+        }
+
+        /// The system sleeps for `time`, and the timers stand still.
+        fn sleep(&self, time: Duration) {
+            *self.slept.lock().expect("poisoned") += time;
         }
 
         fn lose_v6(&self) {
@@ -260,12 +295,16 @@ mod tests {
             let actor = Actor::start(monitor, ready(State::fake()))
                 .await
                 .expect("the monitor starts");
-            let system = system.clone();
+            let (system, start) = (system.clone(), Instant::now());
+            let slept = Arc::clone(&system.slept);
+            let clock = move || start.elapsed() + *slept.lock().expect("poisoned");
             Running {
                 published: actor.state().watch(),
                 messages: messages.expect("the monitor got its channel"),
-                start: Instant::now(),
-                _actor: AbortOnDropHandle::new(task::spawn(actor.run_with(move || system.read()))),
+                start,
+                _actor: AbortOnDropHandle::new(task::spawn(
+                    actor.run_with(move || system.read(), clock),
+                )),
             }
         }
 
@@ -393,6 +432,35 @@ mod tests {
             system.reads(),
             3,
             "1 read for each tick, none for a missed one"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_is_noted_at_the_next_tick_though_the_timers_stood_still() {
+        let system = System::new();
+        let mut actor = Running::on(&system).await;
+        time::sleep(POLL_INTERVAL / 3).await;
+        system.sleep(POLL_INTERVAL * 4);
+
+        let (state, at) = actor.next().await;
+
+        assert!(state.last_unsuspend.is_some(), "the sleep is noted");
+        assert_eq!(at, POLL_INTERVAL, "when the state is published");
+    }
+
+    /// No test can put the system to sleep: this one shows the unit of the clock only.
+    #[test]
+    fn the_clock_of_the_system_goes_as_fast_as_the_time() {
+        let (clock, start) = (clock(), std::time::Instant::now());
+        let before = clock();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let passed = clock() - before;
+
+        let limit = start.elapsed() + Duration::from_millis(1);
+        assert!(
+            (Duration::from_millis(49)..=limit).contains(&passed),
+            "{passed:?} on the clock in at most {limit:?}"
         );
     }
 }
