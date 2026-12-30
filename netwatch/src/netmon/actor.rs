@@ -69,7 +69,9 @@ impl Actor {
 
     /// Starts the OS specific monitor with `monitor` and then reads the state with `read`.
     ///
-    /// In this order a change between the two is a message of the monitor.
+    /// In this order a change between the two gives a message. On BSD the monitor listens when
+    /// `monitor` returns. On Linux it opens its connection later, in its own task, and the opening
+    /// counts as a change.
     pub(super) async fn start(
         monitor: impl FnOnce(mpsc::Sender<NetworkMessage>) -> Result<RouteMonitor, os::Error>,
         read: impl Future<Output = State>,
@@ -190,7 +192,7 @@ mod tests {
 
     use super::*;
 
-    /// The monitor listens before the state is read, so no change falls between the two.
+    /// The monitor starts before the state is read. A test of each system shows what it tells.
     #[tokio::test]
     async fn the_monitor_starts_before_the_state_is_read() {
         let listens = Cell::new(false);
