@@ -1,4 +1,4 @@
-use n0_future::time::{self, Duration, Instant};
+use n0_future::time::{self, Duration, Instant, MissedTickBehavior};
 use n0_watcher::Watchable;
 pub(super) use os::Error;
 use os::RouteMonitor;
@@ -35,13 +35,17 @@ pub(super) enum NetworkMessage {
     Change,
 }
 
-/// How often we execute a check for big jumps in wall time.
+/// How often the state is read with no message, and a check for big jumps in wall time runs.
+///
+/// It is the most time that a published state stays behind the system.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-const POLL_WALL_TIME_INTERVAL: Duration = Duration::from_secs(15);
+const POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Set background polling time to 1h to effectively disable it on mobile,
 /// to avoid increased battery usage. Sleep detection won't work this way there.
 #[cfg(any(target_os = "ios", target_os = "android"))]
-const POLL_WALL_TIME_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How long no message comes before the state is read for the ones that came.
+const DEBOUNCE: Duration = Duration::from_millis(250);
 const MON_CHAN_CAPACITY: usize = 16;
 const ACTOR_CHAN_CAPACITY: usize = 16;
 
@@ -101,28 +105,31 @@ impl Actor {
         self.actor_sender.clone()
     }
 
-    pub(super) async fn run(mut self) {
-        const DEBOUNCE: Duration = Duration::from_millis(250);
+    pub(super) async fn run(self) {
+        self.run_with(State::new).await
+    }
 
+    /// Runs the actor. It reads the state with `read`.
+    async fn run_with<Read: Future<Output = State>>(mut self, read: impl Fn() -> Read) {
         let mut pending_change = false;
-        let mut pending_time_jump = false;
         let debounce = time::sleep(DEBOUNCE);
         tokio::pin!(debounce);
-        let mut wall_time_interval = time::interval(POLL_WALL_TIME_INTERVAL);
+        let mut poll = time::interval_at(Instant::now() + POLL_INTERVAL, POLL_INTERVAL);
+        poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
-                _ = &mut debounce, if pending_change || pending_time_jump => {
-                    self.handle_potential_change(pending_time_jump).await;
+                _ = &mut debounce, if pending_change => {
+                    self.handle_potential_change(read().await, false);
                     pending_change = false;
-                    pending_time_jump = false;
                 }
-                _ = wall_time_interval.tick() => {
-                    trace!("tick: wall_time_interval");
-                    if self.check_wall_time_advance() {
-                        pending_time_jump = true;
-                        debounce.as_mut().reset(Instant::now() + DEBOUNCE);
-                    }
+                _ = poll.tick() => {
+                    trace!("tick: poll");
+                    let time_jumped = self.check_wall_time_advance();
+                    // The system can drop a message with no error, and messages with no pause move
+                    // the debounce each time. A change that waits for the debounce keeps waiting:
+                    // the state can show it later than its message comes.
+                    self.handle_potential_change(read().await, time_jumped);
                 }
                 event = self.mon_receiver.recv() => {
                     match event {
@@ -154,17 +161,20 @@ impl Actor {
         }
     }
 
-    async fn handle_potential_change(&mut self, time_jumped: bool) {
+    fn handle_potential_change(&mut self, mut new_state: State, time_jumped: bool) {
         trace!("potential change");
 
-        let mut new_state = State::new().await;
         let old_state = &self.interface_state.get();
 
-        if time_jumped {
-            new_state.last_unsuspend.replace(Instant::now());
-        } else if old_state == &new_state {
+        // A read knows nothing of a sleep: the note of the last one stays until the next one.
+        new_state.last_unsuspend = if time_jumped {
+            Some(Instant::now())
+        } else {
+            old_state.last_unsuspend
+        };
+        if old_state == &new_state {
             // No major changes, continue on
-            debug!("no changes detected");
+            trace!("no changes detected");
             return;
         }
 
@@ -172,11 +182,11 @@ impl Actor {
     }
 
     /// Reports whether wall time jumped more than 150%
-    /// of `POLL_WALL_TIME_INTERVAL`, indicating we probably just came out of sleep.
+    /// of `POLL_INTERVAL`, indicating we probably just came out of sleep.
     fn check_wall_time_advance(&mut self) -> bool {
         let now = Instant::now();
         let jumped = if let Some(elapsed) = now.checked_duration_since(self.wall_time) {
-            elapsed > POLL_WALL_TIME_INTERVAL * 3 / 2
+            elapsed > POLL_INTERVAL * 3 / 2
         } else {
             false
         };
@@ -188,9 +198,91 @@ impl Actor {
 
 #[cfg(all(test, not(any(posix_minimal, wasm_browser))))]
 mod tests {
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        future::{Ready, ready},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use n0_future::task::{self, AbortOnDropHandle};
+    use n0_watcher::Watcher as _;
 
     use super::*;
+
+    /// A system that has the state that the test gives it.
+    #[derive(Clone)]
+    struct System {
+        state: Arc<Mutex<State>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl System {
+        fn new() -> Self {
+            System {
+                state: Arc::new(Mutex::new(State::fake())),
+                reads: Arc::default(),
+            }
+        }
+
+        fn read(&self) -> Ready<State> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            ready(self.state.lock().expect("poisoned").clone())
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+
+        fn lose_v6(&self) {
+            self.state.lock().expect("poisoned").have_v6 = false;
+        }
+    }
+
+    /// An actor that runs and watches a [`System`]. Its messages come from the test only.
+    struct Running {
+        published: n0_watcher::Direct<State>,
+        messages: mpsc::Sender<NetworkMessage>,
+        start: Instant,
+        _actor: AbortOnDropHandle<()>,
+    }
+
+    impl Running {
+        async fn on(system: &System) -> Self {
+            let mut messages = None;
+            let monitor = |sender| {
+                messages = Some(sender);
+                let (unread, _) = mpsc::channel(1);
+                RouteMonitor::new(unread)
+            };
+            let actor = Actor::start(monitor, ready(State::fake()))
+                .await
+                .expect("the monitor starts");
+            let system = system.clone();
+            Running {
+                published: actor.state().watch(),
+                messages: messages.expect("the monitor got its channel"),
+                start: Instant::now(),
+                _actor: AbortOnDropHandle::new(task::spawn(actor.run_with(move || system.read()))),
+            }
+        }
+
+        async fn message(&self) {
+            let sent = self.messages.send(NetworkMessage::Change).await;
+            assert!(sent.is_ok(), "the actor runs");
+        }
+
+        /// The next state that the actor publishes, and when, from the start of the actor.
+        async fn next(&mut self) -> (State, Duration) {
+            let state = time::timeout(POLL_INTERVAL * 5, self.published.updated())
+                .await
+                .expect("no state in 5 ticks")
+                .expect("the actor runs");
+            (state, self.start.elapsed())
+        }
+    }
 
     /// The monitor starts before the state is read. A test of each system shows what it tells.
     #[tokio::test]
@@ -211,5 +303,96 @@ mod tests {
         let actor = Actor::start(monitor, read).await;
 
         assert!(actor.is_ok(), "the monitor starts");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_with_no_message_is_published_at_the_next_tick() {
+        let system = System::new();
+        let mut actor = Running::on(&system).await;
+        system.lose_v6();
+
+        let (state, at) = actor.next().await;
+
+        assert!(!state.have_v6, "the state of the system");
+        assert_eq!(at, POLL_INTERVAL, "when the state is published");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_equal_state_at_a_tick_is_not_published() {
+        let system = System::new();
+        let mut actor = Running::on(&system).await;
+
+        let ticks = POLL_INTERVAL * 3 + DEBOUNCE;
+        let published = time::timeout(ticks, actor.published.updated()).await;
+
+        assert!(published.is_err(), "an equal state is published");
+        assert_eq!(system.reads(), 3, "reads in 3 ticks");
+    }
+
+    /// The state shows the change 100 ms after its message, and the tick comes between the two.
+    #[tokio::test(start_paused = true)]
+    async fn a_tick_leaves_the_change_that_waits_to_the_debounce() {
+        let system = System::new();
+        let mut actor = Running::on(&system).await;
+        let step = Duration::from_millis(50);
+        time::sleep(POLL_INTERVAL - step).await;
+        actor.message().await;
+        time::sleep(step * 2).await;
+        assert_eq!(system.reads(), 1, "the tick reads the state");
+        system.lose_v6();
+
+        let (state, at) = actor.next().await;
+
+        assert!(!state.have_v6, "the state of the system");
+        assert_eq!(
+            at,
+            POLL_INTERVAL - step + DEBOUNCE,
+            "when the state is published"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn messages_with_no_pause_hold_the_state_back_one_tick_at_most() {
+        let system = System::new();
+        let mut actor = Running::on(&system).await;
+        system.lose_v6();
+        let messages = actor.messages.clone();
+        let _sends = AbortOnDropHandle::new(task::spawn(async move {
+            while messages.send(NetworkMessage::Change).await.is_ok() {
+                time::sleep(DEBOUNCE / 2).await;
+            }
+        }));
+
+        let (state, at) = actor.next().await;
+
+        assert!(!state.have_v6, "the state of the system");
+        assert_eq!(at, POLL_INTERVAL, "when the state is published");
+    }
+
+    /// The process stands still for almost 4 ticks, and the tick after the next one comes 100 ms later.
+    #[tokio::test(start_paused = true)]
+    async fn a_time_jump_is_noted_at_the_next_tick_and_the_note_stays() {
+        let system = System::new();
+        let mut actor = Running::on(&system).await;
+        tokio::task::yield_now().await;
+        let stop = POLL_INTERVAL * 4 - Duration::from_millis(100);
+        tokio::time::advance(stop).await;
+
+        let (state, at) = actor.next().await;
+        let more = time::timeout(POLL_INTERVAL * 2, actor.published.updated()).await;
+
+        assert!(state.last_unsuspend.is_some(), "the jump is noted");
+        assert_eq!(at, stop, "when the state is published");
+        assert!(more.is_err(), "a tick with no change publishes a state");
+        assert_eq!(
+            actor.published.get().last_unsuspend,
+            state.last_unsuspend,
+            "the note after 2 more ticks"
+        );
+        assert_eq!(
+            system.reads(),
+            3,
+            "1 read for each tick, none for a missed one"
+        );
     }
 }
