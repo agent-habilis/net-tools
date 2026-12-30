@@ -56,11 +56,21 @@ pub(super) enum ActorMessage {
 
 impl Actor {
     pub(super) async fn new() -> Result<Self, os::Error> {
-        let interface_state = State::new().await;
+        Self::start(RouteMonitor::new, State::new()).await
+    }
+
+    /// Starts the OS specific monitor with `monitor` and then reads the state with `read`.
+    ///
+    /// In this order a change between the two is a message of the monitor.
+    pub(super) async fn start(
+        monitor: impl FnOnce(mpsc::Sender<NetworkMessage>) -> Result<RouteMonitor, os::Error>,
+        read: impl Future<Output = State>,
+    ) -> Result<Self, os::Error> {
+        let (mon_sender, mon_receiver) = mpsc::channel(MON_CHAN_CAPACITY);
+        let route_monitor = monitor(mon_sender)?;
+        let interface_state = read.await;
         let wall_time = Instant::now();
 
-        let (mon_sender, mon_receiver) = mpsc::channel(MON_CHAN_CAPACITY);
-        let route_monitor = RouteMonitor::new(mon_sender)?;
         let (actor_sender, actor_receiver) = mpsc::channel(ACTOR_CHAN_CAPACITY);
 
         Ok(Actor {
@@ -163,5 +173,33 @@ impl Actor {
 
         self.wall_time = now;
         jumped
+    }
+}
+
+#[cfg(all(test, not(any(posix_minimal, wasm_browser))))]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// The monitor listens before the state is read, so no change falls between the two.
+    #[tokio::test]
+    async fn the_monitor_starts_before_the_state_is_read() {
+        let listens = Cell::new(false);
+        let monitor = |sender| {
+            listens.set(true);
+            RouteMonitor::new(sender)
+        };
+        let read = async {
+            assert!(
+                listens.get(),
+                "the state is read before the monitor listens"
+            );
+            State::fake()
+        };
+
+        let actor = Actor::start(monitor, read).await;
+
+        assert!(actor.is_ok(), "the monitor starts");
     }
 }

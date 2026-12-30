@@ -82,6 +82,7 @@ fn setup_netlink() -> std::io::Result<(
 
 /// Forwards the interesting changes of 1 netlink connection after the other, and opens them with `connect`.
 ///
+/// Each connection that opens counts as a change.
 /// Returns when the receiver of `sender` is gone.
 async fn run<Connection, Messages>(
     mut connect: impl FnMut() -> std::io::Result<(Connection, Messages)>,
@@ -95,6 +96,10 @@ async fn run<Connection, Messages>(
         match connect() {
             Ok((_connection, mut messages)) => {
                 let opened = time::Instant::now();
+                // A change from before this connection gives no message.
+                if sender.send(NetworkMessage::Change).await.is_err() {
+                    break;
+                }
                 let should_reconnect = process_messages(&sender, &mut messages).await;
                 // _connection dropped here, aborting the connection task
                 if !should_reconnect {
@@ -126,6 +131,13 @@ async fn process_messages(
         match message.payload {
             NetlinkPayload::Error(err) => {
                 warn!("error reading netlink payload: {:?}", err);
+            }
+            // The kernel dropped messages, and one of them can be a change.
+            NetlinkPayload::Overrun(_) => {
+                trace!("messages lost");
+                if sender.send(NetworkMessage::Change).await.is_err() {
+                    return false;
+                }
             }
             NetlinkPayload::Done(_) => {
                 trace!("done received, reconnecting");
@@ -240,6 +252,54 @@ mod tests {
         let payload = NetlinkPayload::InnerMessage(link);
         let message = NetlinkMessage::new(NetlinkHeader::default(), payload);
         (message, SocketAddr::new(0, 0))
+    }
+
+    /// Each connection that opens gives one change, also when it has no message.
+    #[tokio::test(start_paused = true)]
+    async fn each_connection_counts_as_a_change() {
+        let mut ended = Some(n0_future::stream::empty::<Message>().boxed());
+        let connect = move || {
+            let messages = ended.take();
+            Ok((
+                future::pending::<()>(),
+                messages.unwrap_or_else(|| n0_future::stream::pending().boxed()),
+            ))
+        };
+        let (sender, mut receiver) = mpsc::channel(16);
+        let _monitor = AbortOnDropHandle::new(tokio::task::spawn(run(connect, sender)));
+
+        let limit = Duration::from_secs(60);
+        for connection in 1..=2 {
+            let change = time::timeout(limit, receiver.recv()).await;
+            assert!(
+                matches!(change, Ok(Some(NetworkMessage::Change))),
+                "no change for connection {connection}"
+            );
+        }
+        let third = time::timeout(limit, receiver.recv()).await;
+        assert!(
+            third.is_err(),
+            "one change for one connection, not {third:?}"
+        );
+    }
+
+    /// A report of lost messages is a change, and the connection stays.
+    #[tokio::test(start_paused = true)]
+    async fn lost_messages_count_as_a_change() {
+        let lost = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Overrun(vec![]));
+        let messages = n0_future::stream::iter([(lost, SocketAddr::new(0, 0))])
+            .chain(n0_future::stream::pending());
+        let mut messages = messages.boxed();
+        let (sender, mut receiver) = mpsc::channel(16);
+
+        let limit = Duration::from_secs(60);
+        let end = time::timeout(limit, process_messages(&sender, &mut messages)).await;
+
+        assert!(end.is_err(), "the connection is lost");
+        assert!(
+            matches!(receiver.try_recv(), Ok(NetworkMessage::Change)),
+            "no change"
+        );
     }
 
     /// The seconds between the first connections of a monitor. Connection number `n` lives
