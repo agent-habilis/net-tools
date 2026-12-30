@@ -37,7 +37,7 @@ pub enum Error {
 /// Maximum backoff between two netlink connections.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Initial backoff, doubled toward [`MAX_BACKOFF`].
+/// Initial backoff, doubled toward [`MAX_BACKOFF`]. A connection that lived longer than that starts it again.
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 
 const fn nl_mgrp(group: u32) -> u32 {
@@ -94,11 +94,14 @@ async fn run<Connection, Messages>(
     loop {
         match connect() {
             Ok((_connection, mut messages)) => {
-                backoff = INITIAL_BACKOFF;
+                let opened = time::Instant::now();
                 let should_reconnect = process_messages(&sender, &mut messages).await;
                 // _connection dropped here, aborting the connection task
                 if !should_reconnect {
                     break;
+                }
+                if opened.elapsed() > MAX_BACKOFF {
+                    backoff = INITIAL_BACKOFF;
                 }
                 warn!("netlink connection lost, reconnecting");
             }
@@ -224,4 +227,68 @@ impl RouteMonitor {
 
 pub(crate) fn is_interesting_interface(_name: &str) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future;
+
+    use netlink_packet_core::NetlinkHeader;
+
+    use super::*;
+
+    type Message = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr);
+
+    fn a_message() -> Message {
+        let link = RouteNetlinkMessage::NewLink(Default::default());
+        let payload = NetlinkPayload::InnerMessage(link);
+        let message = NetlinkMessage::new(NetlinkHeader::default(), payload);
+        (message, SocketAddr::new(0, 0))
+    }
+
+    /// The seconds between the first connections of a monitor. Connection number `n` lives
+    /// `lives[n]` seconds, and it gives a message at its end.
+    async fn seconds_between_connections(lives: &'static [u64]) -> Vec<u64> {
+        let (connected, mut connections) = mpsc::unbounded_channel();
+        let mut left = lives.iter();
+        let connect = move || {
+            connected.send(time::Instant::now()).ok();
+            let life = Duration::from_secs(left.next().copied().unwrap_or_default());
+            let last_message = async move {
+                time::sleep(life).await;
+                a_message()
+            };
+            Ok((
+                future::pending::<()>(),
+                n0_future::stream::once_future(last_message).boxed(),
+            ))
+        };
+        let (sender, _receiver) = mpsc::channel(16);
+        let _monitor = AbortOnDropHandle::new(tokio::task::spawn(run(connect, sender)));
+
+        let mut last = connections.recv().await.expect("the monitor runs");
+        let mut seconds = Vec::new();
+        for _ in lives {
+            let at = connections.recv().await.expect("the monitor runs");
+            seconds.push((at - last).as_secs());
+            last = at;
+        }
+        seconds
+    }
+
+    /// The time between two connections that end at once doubles, also when they give messages.
+    #[tokio::test(start_paused = true)]
+    async fn connections_that_end_at_once_are_opened_with_a_growing_backoff() {
+        let seconds = seconds_between_connections(&[0; 7]).await;
+
+        assert_eq!(seconds, [1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    /// A connection that lived longer than the longest backoff starts it again.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_lived_long_resets_the_backoff() {
+        let seconds = seconds_between_connections(&[0, 0, 29, 31, 0]).await;
+
+        assert_eq!(seconds, [1, 2, 29 + 4, 31 + 1, 2]);
+    }
 }
