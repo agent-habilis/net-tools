@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
+    pin::pin,
 };
 
 use libc::{
@@ -57,7 +58,7 @@ macro_rules! get_nla {
 
 #[allow(clippy::type_complexity)]
 fn setup_netlink() -> std::io::Result<(
-    AbortOnDropHandle<()>,
+    impl Future<Output = ()>,
     impl Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)>,
 )> {
     use netlink_sys::protocols::NETLINK_ROUTE;
@@ -75,9 +76,7 @@ fn setup_netlink() -> std::io::Result<(
     let addr = SocketAddr::new(0, groups);
     conn.socket_mut().socket_mut().bind(&addr)?;
 
-    let conn_handle = AbortOnDropHandle::new(tokio::task::spawn(conn));
-
-    Ok((conn_handle, messages))
+    Ok((conn, messages))
 }
 
 /// Forwards the interesting changes of 1 netlink connection after the other, and opens them with `connect`.
@@ -88,20 +87,20 @@ async fn run<Connection, Messages>(
     mut connect: impl FnMut() -> std::io::Result<(Connection, Messages)>,
     sender: mpsc::Sender<NetworkMessage>,
 ) where
+    Connection: Future<Output = ()>,
     Messages: Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)> + Unpin,
 {
     let mut backoff = INITIAL_BACKOFF;
 
     loop {
         match connect() {
-            Ok((_connection, mut messages)) => {
+            Ok((connection, messages)) => {
                 let opened = time::Instant::now();
                 // A change from before this connection gives no message.
                 if sender.send(NetworkMessage::Change).await.is_err() {
                     break;
                 }
-                let should_reconnect = process_messages(&sender, &mut messages).await;
-                // _connection dropped here, aborting the connection task
+                let should_reconnect = drive(connection, messages, &sender).await;
                 if !should_reconnect {
                     break;
                 }
@@ -117,6 +116,24 @@ async fn run<Connection, Messages>(
         time::sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+/// Drives one connection and forwards its interesting changes.
+///
+/// The connection has no task of its own. A runtime that stops drops it together with this future, so the end of
+/// `messages` is the end of the connection and no other thing. Returns the result of [`process_messages`].
+async fn drive(
+    connection: impl Future<Output = ()>,
+    mut messages: impl Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)> + Unpin,
+    sender: &mpsc::Sender<NetworkMessage>,
+) -> bool {
+    let mut processed = pin!(process_messages(sender, &mut messages));
+    tokio::select! {
+        should_reconnect = &mut processed => return should_reconnect,
+        () = connection => {}
+    }
+    // The connection is dropped, so `messages` ends after the last one that it gave.
+    processed.await
 }
 
 /// Returns `true` if the connection was lost (should reconnect),
@@ -239,9 +256,15 @@ impl RouteMonitor {
 
 #[cfg(test)]
 mod tests {
-    use std::future;
+    use std::{
+        fmt, future, mem,
+        sync::{Arc, Mutex},
+    };
 
     use netlink_packet_core::NetlinkHeader;
+    use tokio::runtime;
+    use tracing::{Dispatch, Event, Level, Subscriber, dispatcher, field};
+    use tracing_subscriber::{Layer, layer::Context, prelude::*, registry};
 
     use super::*;
 
@@ -250,6 +273,14 @@ mod tests {
     fn a_message() -> Message {
         let link = RouteNetlinkMessage::NewLink(Default::default());
         let payload = NetlinkPayload::InnerMessage(link);
+        let message = NetlinkMessage::new(NetlinkHeader::default(), payload);
+        (message, SocketAddr::new(0, 0))
+    }
+
+    /// A message that the monitor forwards.
+    fn a_change() -> Message {
+        let address = RouteNetlinkMessage::DelAddress(Default::default());
+        let payload = NetlinkPayload::InnerMessage(address);
         let message = NetlinkMessage::new(NetlinkHeader::default(), payload);
         (message, SocketAddr::new(0, 0))
     }
@@ -302,6 +333,74 @@ mod tests {
         );
     }
 
+    /// A monitor is one task: its connection stops when it stops, never before.
+    #[tokio::test]
+    async fn the_connection_has_no_task_of_its_own() {
+        let (sender, mut receiver) = mpsc::channel(16);
+        let _monitor = RouteMonitor::new(sender).expect("the monitor starts");
+
+        let started = time::timeout(Duration::from_secs(10), receiver.recv()).await;
+
+        assert!(
+            matches!(started, Ok(Some(NetworkMessage::Change))),
+            "no connection: {started:?}"
+        );
+        let tasks = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        assert_eq!(tasks, 1, "the monitor is one task");
+    }
+
+    /// The connection runs while a change waits for its reader.
+    #[tokio::test(start_paused = true)]
+    async fn the_connection_runs_while_a_change_waits_for_its_reader() {
+        let (sender, _receiver) = mpsc::channel(1);
+        sender
+            .send(NetworkMessage::Change)
+            .await
+            .expect("one place");
+        let (ran, has_run) = tokio::sync::oneshot::channel();
+        let connection = async move {
+            time::sleep(Duration::from_secs(1)).await;
+            ran.send(()).ok();
+            future::pending().await
+        };
+        let messages = n0_future::stream::iter([a_change()]).chain(n0_future::stream::pending());
+
+        let limit = Duration::from_secs(60);
+        let _monitor = AbortOnDropHandle::new(tokio::task::spawn(async move {
+            drive(connection, messages.boxed(), &sender).await
+        }));
+
+        let run = time::timeout(limit, has_run).await;
+        assert!(
+            matches!(run, Ok(Ok(()))),
+            "the connection waits for the reader"
+        );
+    }
+
+    /// The messages that a connection gave before its end are forwarded after it.
+    #[tokio::test(start_paused = true)]
+    async fn the_messages_of_a_connection_that_ended_are_forwarded() {
+        let (given, messages) = mpsc::unbounded_channel();
+        given.send(a_change()).expect("open");
+        let connection = async move { drop(given) };
+        let messages = n0_future::stream::unfold(messages, async |mut messages| {
+            time::sleep(Duration::from_secs(1)).await;
+            messages.recv().await.map(|message| (message, messages))
+        });
+        let (sender, mut receiver) = mpsc::channel(16);
+
+        let limit = Duration::from_secs(60);
+        let ended = time::timeout(limit, drive(connection, messages.boxed(), &sender)).await;
+
+        assert!(matches!(ended, Ok(true)), "the end is a loss: {ended:?}");
+        assert!(
+            matches!(receiver.try_recv(), Ok(NetworkMessage::Change)),
+            "the change is lost"
+        );
+    }
+
     /// The seconds between the first connections of a monitor. Connection number `n` lives
     /// `lives[n]` seconds, and it gives a message at its end.
     async fn seconds_between_connections(lives: &'static [u64]) -> Vec<u64> {
@@ -346,5 +445,74 @@ mod tests {
         let seconds = seconds_between_connections(&[0, 0, 29, 31, 0]).await;
 
         assert_eq!(seconds, [1, 2, 29 + 4, 31 + 1, 2]);
+    }
+
+    /// Keeps the text of each warning.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl Warnings {
+        fn take(&self) -> Vec<String> {
+            mem::take(&mut *self.0.lock().expect("no panic"))
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for Warnings {
+        fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+            if *event.metadata().level() == Level::WARN {
+                let mut text = String::new();
+                event.record(&mut |field: &field::Field, value: &dyn fmt::Debug| {
+                    if field.name() == "message" {
+                        text = format!("{value:?}");
+                    }
+                });
+                self.0.lock().expect("no panic").push(text);
+            }
+        }
+    }
+
+    /// A runtime with 2 workers that write their log into `log`.
+    fn two_workers(log: &Dispatch) -> runtime::Runtime {
+        let log = log.clone();
+        runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            // The log of a worker is set until its thread ends.
+            .on_thread_start(move || mem::forget(dispatcher::set_default(&log)))
+            .build()
+            .expect("a runtime")
+    }
+
+    /// The end of a runtime is no lost connection, also when it comes while the monitors start.
+    #[test]
+    fn a_runtime_that_stops_loses_no_connection() {
+        let warnings = Warnings::default();
+        let log = Dispatch::new(registry().with(warnings.clone()));
+        let _here = dispatcher::set_default(&log);
+        let runtime = two_workers(&log);
+        let probe = runtime.spawn(async { warn!("a probe") });
+        runtime.block_on(probe).expect("the probe runs");
+        assert_eq!(
+            warnings.take(),
+            ["a probe"],
+            "a warning of a worker is read"
+        );
+
+        for stopped in 0..100 {
+            let runtime = two_workers(&log);
+            let monitors = runtime.block_on(async {
+                let monitor = |_| {
+                    let (sender, receiver) = mpsc::channel(16);
+                    let monitor = RouteMonitor::new(sender).expect("the monitor starts");
+                    (monitor, receiver)
+                };
+                (0..32).map(monitor).collect::<Vec<_>>()
+            });
+            drop(runtime);
+            drop(monitors);
+
+            let text = warnings.take();
+            assert!(text.is_empty(), "runtime {stopped} stopped with {text:?}");
+        }
     }
 }
