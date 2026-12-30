@@ -152,6 +152,7 @@ async fn process_messages(
             // The kernel dropped messages, and one of them can be a change.
             NetlinkPayload::Overrun(_) => {
                 trace!("messages lost");
+                addr_cache.clear();
                 if sender.send(NetworkMessage::Change).await.is_err() {
                     return false;
                 }
@@ -331,6 +332,37 @@ mod tests {
             matches!(receiver.try_recv(), Ok(NetworkMessage::Change)),
             "no change"
         );
+    }
+
+    /// An address that comes again is a change if messages were lost before it: its removal can be
+    /// one of them.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_comes_again_after_lost_messages_is_a_change() {
+        let new_address = || {
+            let mut message = address::AddressMessage::default();
+            let addr = IpAddr::from([192, 0, 2, 1]);
+            let attribute = address::AddressAttribute::Address(addr);
+            message.attributes.push(attribute);
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewAddress(message))
+        };
+        let lost = NetlinkPayload::Overrun(vec![]);
+        let payloads = [new_address(), new_address(), lost, new_address()];
+        let messages = payloads.map(|payload| {
+            let message = NetlinkMessage::new(NetlinkHeader::default(), payload);
+            (message, SocketAddr::new(0, 0))
+        });
+        let mut messages = n0_future::stream::iter(messages);
+        let (sender, mut receiver) = mpsc::channel(16);
+
+        process_messages(&sender, &mut messages).await;
+
+        drop(sender);
+        let mut changes = 0;
+        while receiver.recv().await.is_some() {
+            changes += 1;
+        }
+        // The address, the lost messages, and the address again.
+        assert_eq!(changes, 3);
     }
 
     /// A monitor is one task: its connection stops when it stops, never before.
