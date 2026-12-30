@@ -34,6 +34,12 @@ pub enum Error {
     Io { source: std::io::Error },
 }
 
+/// Maximum backoff between two netlink connections.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Initial backoff, doubled toward [`MAX_BACKOFF`].
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
 const fn nl_mgrp(group: u32) -> u32 {
     if group > 31 {
         panic!("use netlink_sys::Socket::add_membership() for this group");
@@ -72,6 +78,37 @@ fn setup_netlink() -> std::io::Result<(
     let conn_handle = AbortOnDropHandle::new(tokio::task::spawn(conn));
 
     Ok((conn_handle, messages))
+}
+
+/// Forwards the interesting changes of 1 netlink connection after the other, and opens them with `connect`.
+///
+/// Returns when the receiver of `sender` is gone.
+async fn run<Connection, Messages>(
+    mut connect: impl FnMut() -> std::io::Result<(Connection, Messages)>,
+    sender: mpsc::Sender<NetworkMessage>,
+) where
+    Messages: Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)> + Unpin,
+{
+    let mut backoff = INITIAL_BACKOFF;
+
+    loop {
+        match connect() {
+            Ok((_connection, mut messages)) => {
+                backoff = INITIAL_BACKOFF;
+                let should_reconnect = process_messages(&sender, &mut messages).await;
+                // _connection dropped here, aborting the connection task
+                if !should_reconnect {
+                    break;
+                }
+                warn!("netlink connection lost, reconnecting");
+            }
+            Err(err) => {
+                warn!("failed to setup netlink: {:?}", err);
+            }
+        }
+        time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
 }
 
 /// Returns `true` if the connection was lost (should reconnect),
@@ -177,29 +214,7 @@ async fn process_messages(
 
 impl RouteMonitor {
     pub(super) fn new(sender: mpsc::Sender<NetworkMessage>) -> Result<Self, Error> {
-        let handle = tokio::task::spawn(async move {
-            let mut backoff = Duration::from_secs(1);
-            const MAX_BACKOFF: Duration = Duration::from_secs(30);
-
-            loop {
-                match setup_netlink() {
-                    Ok((_conn_handle, mut messages)) => {
-                        backoff = Duration::from_secs(1);
-                        let should_reconnect = process_messages(&sender, &mut messages).await;
-                        // _conn_handle dropped here, aborting the connection task
-                        if !should_reconnect {
-                            break;
-                        }
-                        warn!("netlink connection lost, reconnecting");
-                    }
-                    Err(err) => {
-                        warn!("failed to setup netlink: {:?}", err);
-                    }
-                }
-                time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-            }
-        });
+        let handle = tokio::task::spawn(run(setup_netlink, sender));
 
         Ok(RouteMonitor {
             _handle: AbortOnDropHandle::new(handle),

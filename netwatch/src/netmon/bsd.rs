@@ -49,7 +49,7 @@ fn create_socket() -> std::io::Result<tokio::net::UnixStream> {
 impl RouteMonitor {
     pub(super) fn new(sender: mpsc::Sender<NetworkMessage>) -> Result<Self, Error> {
         let socket = create_socket()?;
-        let handle = tokio::task::spawn(run(socket, sender));
+        let handle = tokio::task::spawn(run(socket, create_socket, sender));
 
         Ok(RouteMonitor {
             _handle: AbortOnDropHandle::new(handle),
@@ -59,27 +59,29 @@ impl RouteMonitor {
 
 /// Reads routing messages and forwards interesting changes.
 ///
-/// Recreates the socket with backoff on error. Returns when the receiver is
-/// gone.
-async fn run(mut socket: tokio::net::UnixStream, sender: mpsc::Sender<NetworkMessage>) {
+/// Recreates the socket with `create` and with backoff on error. Returns when
+/// the receiver is gone.
+async fn run(
+    mut socket: tokio::net::UnixStream,
+    mut create: impl FnMut() -> std::io::Result<tokio::net::UnixStream>,
+    sender: mpsc::Sender<NetworkMessage>,
+) {
     trace!("AF_ROUTE monitor started");
 
     let mut buffer = vec![0u8; 2048];
     let mut backoff = INITIAL_BACKOFF;
 
     loop {
-        if let Err(err) = socket.readable().await {
-            warn!("AF_ROUTE: error awaiting readable: {:?}", err);
-            socket = recreate_socket(&mut backoff).await;
-            continue;
-        }
-
-        match read_available(&socket, &mut buffer, &sender).await {
+        let read = match socket.readable().await {
+            Ok(()) => read_available(&socket, &mut buffer, &sender).await,
+            Err(err) => ControlFlow::Continue(Err(err)),
+        };
+        match read {
             ControlFlow::Break(()) => break,
             ControlFlow::Continue(Ok(_read)) => backoff = INITIAL_BACKOFF,
             ControlFlow::Continue(Err(err)) => {
                 warn!("AF_ROUTE: error reading: {:?}", err);
-                socket = recreate_socket(&mut backoff).await;
+                socket = recreate_socket(&mut create, &mut backoff).await;
             }
         }
     }
@@ -134,10 +136,13 @@ async fn read_available(
 }
 
 /// Recreates the socket, retrying with exponential backoff until it succeeds.
-async fn recreate_socket(backoff: &mut Duration) -> tokio::net::UnixStream {
+async fn recreate_socket(
+    create: &mut impl FnMut() -> std::io::Result<tokio::net::UnixStream>,
+    backoff: &mut Duration,
+) -> tokio::net::UnixStream {
     loop {
         time::sleep(*backoff).await;
-        match create_socket() {
+        match create() {
             Ok(socket) => {
                 *backoff = INITIAL_BACKOFF;
                 return socket;
